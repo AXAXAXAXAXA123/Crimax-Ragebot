@@ -1,1 +1,2135 @@
+-- Crimax (LinoriaLib edition)
+-- LocalScript. Loading a new version destroys the old one.
 
+if _G.CrimaxCleanup then
+	pcall(_G.CrimaxCleanup)
+	_G.CrimaxCleanup = nil
+end
+
+----------------------------------------------------------------
+-- SERVICES / BASICS
+----------------------------------------------------------------
+local Players_R    = game:GetService("Players")
+local UIS_R         = game:GetService("UserInputService")
+local RunService_R  = game:GetService("RunService")
+local RS            = game:GetService("ReplicatedStorage")
+local Stats          = game:GetService("Stats")
+
+local LP        = Players_R.LocalPlayer
+local PlayerGui = LP:WaitForChild("PlayerGui")
+
+local alive = true
+local conns = {}
+local function connect(sig, fn)
+	local c = sig:Connect(fn)
+	table.insert(conns, c)
+	return c
+end
+
+----------------------------------------------------------------
+-- LOAD LINORIALIB (cached on disk after the first run)
+----------------------------------------------------------------
+local repo = "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/"
+local Library, ThemeManager, SaveManager
+local function __loadLinoria()
+	local files = { Library = "Library.lua", ThemeManager = "addons/ThemeManager.lua", SaveManager = "addons/SaveManager.lua" }
+	local srcs = {}
+	for name, path in pairs(files) do
+		local cp = "Crimax/lib_" .. name .. ".lua"
+		local cached
+		pcall(function()
+			if readfile and isfile and isfile(cp) then
+				local s = readfile(cp)
+				if type(s) == "string" and #s > 200 then cached = s end
+			end
+		end)
+		if cached then
+			srcs[name] = cached
+		else
+			task.spawn(function()
+				local ok, s = pcall(function() return game:HttpGet(repo .. path) end)
+				if ok and type(s) == "string" then
+					srcs[name] = s
+					pcall(function()
+						if writefile and isfolder and makefolder then
+							if not isfolder("Crimax") then makefolder("Crimax") end
+							writefile(cp, s)
+						end
+					end)
+				else
+					srcs[name] = false
+				end
+			end)
+		end
+	end
+	local t0 = os.clock()
+	while (srcs.Library == nil or srcs.ThemeManager == nil or srcs.SaveManager == nil) and os.clock() - t0 < 20 do
+		task.wait()
+	end
+	assert(srcs.Library, "[Crimax] couldn't get LinoriaLib")
+	-- UI-only compatibility patch for the upstream Linoria library.
+	-- Keep the native Roblox cursor instead of Linoria's Drawing triangle.
+	local libSource = srcs.Library
+	local cursorPattern = "local State = InputService%.MouseIconEnabled;.-CursorOutline:Remove%(%)"
+	libSource = libSource:gsub(cursorPattern, "-- Native cursor retained.", 1)
+	-- Upstream uses a fixed 509px column height, even for smaller windows.
+	-- Make both columns fit the tab container and retain their scrolling.
+	libSource = libSource:gsub("UDim2%.new%(0%.5, %-12 %+ 2, 0, 507 %+ 2%)", "UDim2.new(0.5, -12, 1, -14)")
+	Library = loadstring(libSource)()
+	if srcs.ThemeManager then ThemeManager = loadstring(srcs.ThemeManager)() end
+	if srcs.SaveManager then SaveManager = loadstring(srcs.SaveManager)() end
+end
+__loadLinoria()
+
+local Toggles = Library.Toggles or (getgenv and getgenv().Toggles) or {}
+local Options = Library.Options or (getgenv and getgenv().Options) or {}
+
+local function notify(text, dur)
+	pcall(function() Library:Notify(text, dur or 3.5) end)
+end
+
+local function build(name, fn)
+	local ok, err = pcall(fn)
+	if not ok then warn("[Crimax] " .. name .. " UI failed: " .. tostring(err)) end
+end
+
+-- Set the actual Linoria accent before any widgets are constructed.
+local function applyRedTheme()
+	Library.AccentColor = Color3.fromRGB(235, 45, 45)
+	if Library.GetDarkerColor then
+		Library.AccentColorDark = Library:GetDarkerColor(Library.AccentColor)
+	end
+	if Library.UpdateColorsUsingRegistry then
+		Library:UpdateColorsUsingRegistry()
+	end
+end
+applyRedTheme()
+
+local Window = Library:CreateWindow({
+	Title = "Crimax",
+	Center = true,
+	AutoShow = true,
+	TabPadding = 8,
+	MenuFadeTime = 0.2,
+	Size = UDim2.fromOffset(720, 500),
+})
+
+
+local RagebotTab  = Window:AddTab("Ragebot")
+local MiscTab     = Window:AddTab("Misc")
+local ShopTab     = Window:AddTab("Shop")
+local SettingsTab = Window:AddTab("Settings")
+
+----------------------------------------------------------------
+-- OWN KEYBIND SYSTEM
+----------------------------------------------------------------
+local function addKey(toggle, id, default)
+	toggle:AddKeyPicker(id, {
+		Default = default or "None",
+		SyncToggleState = false,
+		Mode = "Always",
+		NoUI = true,
+		Text = "Key",
+	})
+end
+
+-- Shows `builder`'s controls only while every dependency toggle matches.
+-- deps entries: "toggle_id" (must be on) or { "toggle_id", wantedValue }.
+local function dependsOn(groupbox, deps, builder)
+	if type(groupbox.AddDependencyBox) ~= "function" then
+		builder(groupbox)
+		return
+	end
+	local box = groupbox:AddDependencyBox()
+	builder(box)
+	local list = {}
+	for _, d in ipairs(deps) do
+		if type(d) == "table" then
+			list[#list + 1] = { Toggles[d[1]], d[2] }
+		else
+			list[#list + 1] = { Toggles[d], true }
+		end
+	end
+	box:SetupDependencies(list)
+end
+
+----------------------------------------------------------------
+-- TARGETKILL CONFIG
+----------------------------------------------------------------
+local TK = {
+	Enabled = false,
+	Keybind = "None",
+	Mode = "Knife",
+	Gun = nil,   -- set once GUN_NAMES exists, right after this table (see below)
+	GunHeight = 15,
+	HighlightSelf = true,
+	Spectate = false,
+	TracerSelf = false,
+	AutoStomp = true,
+	AutoClick = true,
+	ClickInterval = 0.1,
+	KnockedHP = 10,
+	StompPresses = 3,
+	StompMethod = "Auto",
+	ChaosMode = true,
+	HideBelowFloor = true,
+	AirborneSink = 1.5,
+	OrbitSpeed = 100,
+	OrbitRadius = 8,
+	OrbitHeight = -3.1,
+	ChaosSpread = 1.5,
+	TargetCycle = 1,
+	Prediction = 100,
+	HighlightOpacity = 100,
+	TouchFling = false,
+}
+local LAY_DOWN_FACE_UP = true
+
+local SelPlayers = {}
+
+local Misc = {
+	SemiGodmode = false,
+	AutoArmor = false,
+	ArmorBelow = 100,
+	AutoIcecream = false,
+	IcecreamBelow = 80,
+}
+
+local Shop = { TacOnRespawn = false }
+local ShopAPI = {}   -- filled in by the SUPPORT section below
+
+-- Shop lists (names match the models in Workspace.Ignored.Shop)
+local SHOP_GUNS = {
+	"AUG", "Assault Rifle", "Drum Gun", "Glock 19", "Glock 19 Suppressed", "Grenade",
+	"Heavy Assault Rifle", "P90", "Pump Shotgun", "RPG", "SCAR", "SMG", "Sniper", "Tactical Shotgun",
+}
+local SHOP_FOOD  = { "Cranberry", "Donut", "Hamburger", "HotDog", "Ice Cream", "Taco" }
+local SHOP_ARMOR = { "Full Armor", "Medium Armor" }
+
+-- What "Get Tac on respawn" buys.
+local TAC_ITEM = "Tactical Shotgun"
+
+-- Ragebot "Gun" method: weapon stats straight from the game's own ReplicatedStorage.Items module
+-- (t1.WeaponData.Guns), used to pace fire rate / reload. RPG is left out on request.
+local GUNS = {
+	["Revolver"]                  = { FireRate = 6,    MagazineSize = 6,  ReloadTime = 1.5 },
+	["Hunting Rifle"]             = { FireRate = 5,    MagazineSize = 1,  ReloadTime = 3 },
+	["Flamethrower"]              = { FireRate = 23,   MagazineSize = 70, ReloadTime = 1.5 },
+	["Sniper"]                    = { FireRate = 1,    MagazineSize = 1,  ReloadTime = 3 },
+	["Glock 19"]                  = { FireRate = 7.75, MagazineSize = 17, ReloadTime = 1 },
+	["Glock 19 Suppressed"]       = { FireRate = 7.75, MagazineSize = 17, ReloadTime = 1 },
+	["Double Barrel Shotgun"]     = { FireRate = 3,    MagazineSize = 2,  ReloadTime = 1.5 },
+	["Pump Shotgun"]              = { FireRate = 0.7,  MagazineSize = 5,  ReloadTime = 3 },
+	["Tactical Shotgun"]          = { FireRate = 2.5,  MagazineSize = 6,  ReloadTime = 4 },
+	["SMG"]                       = { FireRate = 20,   MagazineSize = 25, ReloadTime = 1.5 },
+	["Heavy Assault Rifle"]       = { FireRate = 3.75, MagazineSize = 25, ReloadTime = 3 },
+	["Assault Rifle"]             = { FireRate = 5.5,  MagazineSize = 30, ReloadTime = 2.7 },
+	["Drum Gun"]                  = { FireRate = 8,    MagazineSize = 40, ReloadTime = 3.2 },
+	["P90"]                       = { FireRate = 10,   MagazineSize = 40, ReloadTime = 3.1 },
+	["SCAR"]                      = { FireRate = 5.5,  MagazineSize = 30, ReloadTime = 2.7 },
+	["Suppressed Assault Rifle"]  = { FireRate = 5.5,  MagazineSize = 30, ReloadTime = 2.7 },
+	["Tactical Submachine Gun"]   = { FireRate = 9,    MagazineSize = 25, ReloadTime = 2.2 },
+	["AUG"]                       = { FireRate = 3.69, MagazineSize = 20, ReloadTime = 2.2 },
+	["Taco Gun"]                  = { FireRate = 20,   MagazineSize = 1,  ReloadTime = 0.5 },
+	-- RPG left out on request.
+}
+local GUN_NAMES = {}
+for name in pairs(GUNS) do table.insert(GUN_NAMES, name) end
+table.sort(GUN_NAMES)
+TK.Gun = GUN_NAMES[1]
+
+-- true while a gun reload is in progress (hidden via CSync) -- Autokill and every other root-mover stand down,
+-- same as a Support trip (see supportHold() further down).
+local gunReloading = false
+
+----------------------------------------------------------------
+-- STATUS LABEL
+----------------------------------------------------------------
+local StatusGui = Instance.new("ScreenGui")
+StatusGui.Name = "CrimaxStatus"
+StatusGui.ResetOnSpawn = false
+StatusGui.IgnoreGuiInset = true
+StatusGui.DisplayOrder = 50
+StatusGui.Parent = PlayerGui
+local StatusLabel = Instance.new("TextLabel")
+StatusLabel.Name = "CrimaxStatusLabel"
+StatusLabel.BackgroundTransparency = 1
+StatusLabel.AutomaticSize = Enum.AutomaticSize.X
+StatusLabel.Size = UDim2.fromOffset(0, 22)
+StatusLabel.AnchorPoint = Vector2.new(0.5, 0)
+StatusLabel.Font = Enum.Font.Code
+StatusLabel.TextSize = 18
+StatusLabel.TextColor3 = Color3.new(1, 1, 1)
+StatusLabel.TextStrokeTransparency = 1
+StatusLabel.Text = ""
+StatusLabel.Visible = false
+StatusLabel.Parent = StatusGui
+local StatusStroke = Instance.new("UIStroke")
+StatusStroke.Color = Color3.new(0, 0, 0)
+StatusStroke.Thickness = 1
+StatusStroke.LineJoinMode = Enum.LineJoinMode.Miter
+StatusStroke.Parent = StatusLabel
+
+local Status = { text = nil }
+connect(RunService_R.RenderStepped, function()
+	if Status.text then
+		local m = UIS_R:GetMouseLocation()
+		StatusLabel.Position = UDim2.fromOffset(m.X, m.Y + 36)
+		StatusLabel.Text = Status.text .. string.rep(".", (math.floor(os.clock() / 0.35) % 3) + 1)
+		StatusLabel.Visible = true
+	else
+		StatusLabel.Visible = false
+	end
+end)
+
+----------------------------------------------------------------
+-- UI
+----------------------------------------------------------------
+build("Ragebot", function()
+	-- LEFT: target + combat
+	local main = RagebotTab:AddLeftGroupbox("Target")
+	addKey(main:AddToggle("tk_enabled", { Text = "Enabled", Default = false,
+		Callback = function(v) TK.Enabled = v end }), "tk_key", "None")
+	main:AddDropdown("tk_mode", { Text = "Mode", Values = { "Knife", "Gun" }, Default = 1,
+		Callback = function(v) TK.Mode = v end })
+
+	local playerBox = main:AddDropdown("tk_targets", { Text = "Targets", Values = {}, Multi = true, AllowNull = true,
+		Callback = function(set)
+			SelPlayers = {}
+			for name, on in pairs(set or {}) do
+				if on then SelPlayers[name] = true end
+			end
+		end })
+	local function refreshTargetNames()
+		local names = {}
+		for _, p in ipairs(Players_R:GetPlayers()) do
+			if p ~= LP then table.insert(names, p.Name) end
+		end
+		table.sort(names)
+		pcall(function() playerBox:SetValues(names) end)
+	end
+	refreshTargetNames()
+	connect(Players_R.PlayerAdded, function() task.wait(0.2); refreshTargetNames() end)
+	connect(Players_R.PlayerRemoving, function() task.defer(refreshTargetNames) end)
+
+	main:AddToggle("tk_spectate", { Text = "Spectate target", Default = false, Callback = function(v) TK.Spectate = v end })
+	main:AddToggle("tk_tracer", { Text = "Tracer self", Default = false, Callback = function(v) TK.TracerSelf = v end })
+	main:AddToggle("tk_highlight", { Text = "Highlight self", Default = true, Callback = function(v) TK.HighlightSelf = v end })
+	dependsOn(main, { "tk_highlight" }, function(b)
+		b:AddSlider("tk_highlightop", { Text = "Opacity", Default = 100, Min = 0, Max = 100, Rounding = 0, Suffix = "%",
+			Callback = function(v) TK.HighlightOpacity = v end })
+	end)
+
+	-- Knife / Gun as real subtabs -- the dropdown-driven dependency box this used to be didn't show/hide
+	-- (this LinoriaLib fetch doesn't resolve dependencies against a dropdown's Option value), so each mode
+	-- just gets its own tab instead. The "tk_mode" dropdown above is still what actually switches behaviour;
+	-- these tabs are only where its settings live.
+	local weaponTabs = RagebotTab:AddLeftTabbox()
+	local knifeTab = weaponTabs:AddTab("Knife")
+	local gunTab = weaponTabs:AddTab("Gun")
+
+	knifeTab:AddToggle("tk_autoclick", { Text = "Auto click (knife)", Default = true, Callback = function(v) TK.AutoClick = v end })
+	dependsOn(knifeTab, { "tk_autoclick" }, function(b)
+		b:AddSlider("tk_clickspeed", { Text = "Click delay", Default = 100, Min = 20, Max = 500, Rounding = 0, Suffix = "ms",
+			Callback = function(v) TK.ClickInterval = v / 1000 end })
+	end)
+
+	-- Gun: pick any gun (except RPG) straight from the game's own weapon list. Reload is automatic -- it fires
+	-- the real Reload remote and hides you with OP csync while it waits out the reload time.
+	gunTab:AddDropdown("tk_gunselect", { Text = "Gun", Values = GUN_NAMES, Default = 1,
+		Callback = function(v) TK.Gun = v end })
+	gunTab:AddSlider("tk_gunheight", { Text = "Height above target", Default = 15, Min = 5, Max = 60, Rounding = 0,
+		Callback = function(v) TK.GunHeight = v end })
+
+	local combat = RagebotTab:AddLeftGroupbox("Stomp")
+	combat:AddToggle("tk_autostomp", { Text = "Auto stomp", Default = true, Callback = function(v) TK.AutoStomp = v end })
+	dependsOn(combat, { "tk_autostomp" }, function(b)
+		b:AddSlider("tk_knockedhp", { Text = "Knocked below HP", Default = 10, Min = 1, Max = 30, Rounding = 0,
+			Callback = function(v) TK.KnockedHP = v end })
+		b:AddSlider("tk_stomppresses", { Text = "Stomp presses", Default = 3, Min = 1, Max = 10, Rounding = 0,
+			Callback = function(v) TK.StompPresses = v end })
+		b:AddDropdown("tk_stompmethod", { Text = "Stomp method", Values = { "Auto", "Prompt", "Remote", "Key" }, Default = 1,
+			Callback = function(v) TK.StompMethod = v end })
+	end)
+
+	-- RIGHT: movement
+	local orbit = RagebotTab:AddRightGroupbox("Orbit")
+	orbit:AddToggle("tk_chaos", { Text = "Chaos mode", Default = true, Callback = function(v) TK.ChaosMode = v end })
+	dependsOn(orbit, { "tk_chaos" }, function(b)
+		b:AddSlider("tk_chaosspread", { Text = "Chaos spread", Default = 1.5, Min = 0, Max = 20, Rounding = 1,
+			Callback = function(v) TK.ChaosSpread = v end })
+	end)
+	dependsOn(orbit, { { "tk_chaos", false } }, function(b)
+		b:AddSlider("tk_orbitspeed", { Text = "Orbit speed", Default = 100, Min = 0, Max = 100, Rounding = 0,
+			Callback = function(v) TK.OrbitSpeed = v end })
+	end)
+	orbit:AddSlider("tk_orbitradius", { Text = "Radius", Default = 8, Min = 2, Max = 40, Rounding = 0,
+		Callback = function(v) TK.OrbitRadius = v end })
+	orbit:AddSlider("tk_orbitheight", { Text = "Height", Default = -3, Min = -5, Max = 20, Rounding = 1,
+		Callback = function(v) TK.OrbitHeight = v end })
+	orbit:AddSlider("tk_targetcycle", { Text = "Target cycle", Default = 1, Min = 0.1, Max = 5, Rounding = 1, Suffix = "s",
+		Callback = function(v) TK.TargetCycle = v end })
+	orbit:AddSlider("tk_prediction", { Text = "Prediction", Default = 100, Min = 0, Max = 1000, Rounding = 0, Suffix = "%",
+		Callback = function(v) TK.Prediction = v end })
+	-- Ported from the "Touch Fling" GUI (DuplexScripts VIP): while orbiting, your real root (hidden from the camera
+	-- same as the rest of Knife orbit) gets a huge alternating velocity burst every frame instead of being zeroed.
+	-- It doesn't move YOU anywhere (the orbit CFrame write still wins next frame), but anything touching your
+	-- hitbox at that instant gets hit with the physics response from that burst, same as the original -- just
+	-- AssemblyLinearVelocity/AssemblyAngularVelocity instead of the deprecated .Velocity it used.
+	orbit:AddToggle("tk_touchfling", { Text = "Touch fling", Default = false, Callback = function(v) TK.TouchFling = v end })
+
+	local floor = RagebotTab:AddRightGroupbox("Floor")
+	floor:AddToggle("tk_hideunderground", { Text = "Hide underground", Default = true, Callback = function(v) TK.HideBelowFloor = v end })
+	dependsOn(floor, { "tk_hideunderground" }, function(b)
+		b:AddSlider("tk_airbornesink", { Text = "Airborne sink", Default = 1.5, Min = 0, Max = 6, Rounding = 1,
+			Callback = function(v) TK.AirborneSink = v end })
+	end)
+end)
+
+-- Attach / Fling state. Declared up here so the Misc tab's callbacks (built below) can close over them; the
+-- actual Heartbeat loops that use getRoot/getHum/etc. are further down, once those helpers exist.
+local Attach = { Enabled = false, Target = nil, Keybind = "None" }
+local Fling = { Enabled = false, Target = nil, Keybind = "None" }
+local startFlingLoop   -- assigned once the fling logic (further down, after getRoot/getHum) is defined
+
+-- A plain single-select player dropdown, refreshed live as people join/leave. Used by both Attach and Fling.
+local function playerDropdown(box, id, text, callback)
+	local dd = box:AddDropdown(id, { Text = text, Values = {}, Default = 1, AllowNull = true, Callback = callback })
+	local function refresh()
+		local names = {}
+		for _, p in ipairs(Players_R:GetPlayers()) do
+			if p ~= LP then table.insert(names, p.Name) end
+		end
+		table.sort(names)
+		pcall(function() dd:SetValues(names) end)
+	end
+	refresh()
+	connect(Players_R.PlayerAdded, function() task.wait(0.2); refresh() end)
+	connect(Players_R.PlayerRemoving, function() task.defer(refresh) end)
+	return dd
+end
+
+build("Misc", function()
+	local sup = MiscTab:AddLeftGroupbox("Support")
+	sup:AddToggle("tk_godmode", { Text = "Semi Godmode", Default = false,
+		Callback = function(v) Misc.SemiGodmode = v end })
+
+	dependsOn(sup, { "tk_godmode" }, function(box)
+		box:AddToggle("tk_autoarmor", { Text = "Auto armor", Default = false, Callback = function(v) Misc.AutoArmor = v end })
+		dependsOn(box, { "tk_autoarmor" }, function(ab)
+			ab:AddSlider("tk_armorbelow", { Text = "Buy below", Default = 100, Min = 0, Max = 100, Rounding = 0, Suffix = "%",
+				Callback = function(v) Misc.ArmorBelow = v end })
+		end)
+
+		box:AddToggle("tk_autoicecream", { Text = "Auto heal (icecream)", Default = false, Callback = function(v) Misc.AutoIcecream = v end })
+		dependsOn(box, { "tk_autoicecream" }, function(ib)
+			ib:AddSlider("tk_icecreambelow", { Text = "Heal below", Default = 80, Min = 0, Max = 100, Rounding = 0, Suffix = "%",
+				Callback = function(v) Misc.IcecreamBelow = v end })
+		end)
+	end)
+
+	local attachBox = MiscTab:AddRightGroupbox("Attach")
+	playerDropdown(attachBox, "tk_attach_target", "Target", function(v) Attach.Target = v end)
+	addKey(attachBox:AddToggle("tk_attach_enabled", { Text = "Enabled", Default = false,
+		Callback = function(v) Attach.Enabled = v end }), "tk_attach_key", "None")
+
+	local flingBox = MiscTab:AddRightGroupbox("Fling")
+	playerDropdown(flingBox, "tk_fling_target", "Target", function(v) Fling.Target = v end)
+	addKey(flingBox:AddToggle("tk_fling_enabled", { Text = "Enabled", Default = false,
+		Callback = function(v)
+			Fling.Enabled = v
+			if v and startFlingLoop then startFlingLoop() end
+		end }), "tk_fling_key", "None")
+end)
+
+build("Shop", function()
+	local function shopPicker(box, id, title, items)
+		box:AddDropdown(id, { Text = title, Values = items, Default = 1 })
+		box:AddButton({ Text = "Buy", Func = function()
+			local o = Options[id]
+			local v = o and o.Value
+			if v then ShopAPI.buy(v) end
+		end })
+	end
+
+	local shop = ShopTab:AddLeftGroupbox("Shop")
+	shopPicker(shop, "tk_shop_gun", "Gun", SHOP_GUNS)
+	shop:AddDivider()
+	shopPicker(shop, "tk_shop_food", "Food", SHOP_FOOD)
+	shop:AddDivider()
+	shopPicker(shop, "tk_shop_armor", "Armor", SHOP_ARMOR)
+
+	local spawn = ShopTab:AddRightGroupbox("Respawn")
+	spawn:AddToggle("tk_tacrespawn", { Text = "Get Tac on respawn", Default = false,
+		Tooltip = "Instantly buys the Tactical Shotgun every time you respawn",
+		Callback = function(v) Shop.TacOnRespawn = v end })
+end)
+
+build("Settings", function()
+	local menu = SettingsTab:AddLeftGroupbox("Menu")
+	local keyRow = menu:AddLabel("Menu keybind")
+	keyRow:AddKeyPicker("tk_menukey", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+	Library.ToggleKeybind = Options.tk_menukey
+	menu:AddButton({ Text = "Unload", Func = function()
+		if _G.CrimaxCleanup then pcall(_G.CrimaxCleanup); _G.CrimaxCleanup = nil end
+	end })
+
+	local credits = SettingsTab:AddRightGroupbox("Info")
+	credits:AddLabel("Rewritten on LinoriaLib.", true)
+
+	-- Config: the library's own SaveManager -- gives Save / Load / Delete / Set autoload / Clear autoload for
+	-- free, same as every other Linoria-based menu. tk_targets and tk_shop_* are left out: a target list only
+	-- makes sense for the server you picked it in, and the shop pickers are one-shot buy buttons, not settings.
+	if SaveManager then
+		build("SaveManager", function()
+			pcall(function()
+				SaveManager:SetLibrary(Library)
+				SaveManager:SetFolder("Crimax/configs")
+				SaveManager:IgnoreThemeSettings()
+				SaveManager:SetIgnoreIndexes({ "tk_targets", "tk_pull_targets", "tk_shop_gun", "tk_shop_food", "tk_shop_armor" })
+				SaveManager:BuildConfigSection(SettingsTab)
+			end)
+		end)
+	end
+
+	-- Theme: the library's own ThemeManager -- lets you re-pick accent/background/outline/font colour and
+	-- persists the choice. Default accent is red (set right after the window was created, above).
+	if ThemeManager then
+		build("ThemeManager", function()
+			pcall(function()
+				ThemeManager:SetLibrary(Library)
+				ThemeManager:SetFolder("Crimax")
+				ThemeManager:ApplyToTab(SettingsTab)
+			end)
+		end)
+	end
+end)
+
+connect(UIS_R.InputBegan, function(input, gp)
+	if gp or UIS_R:GetFocusedTextBox() then return end
+	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+	if TK.Keybind ~= "None" and input.KeyCode.Name == TK.Keybind then
+		TK.Enabled = not TK.Enabled
+		local tg = Toggles.tk_enabled
+		if tg then pcall(function() tg:SetValue(TK.Enabled) end) end
+	end
+end)
+connect(RunService_R.Heartbeat, function()
+	local o = Options.tk_key
+	if o and o.Value then
+		local name = (typeof(o.Value) == "EnumItem") and o.Value.Name or tostring(o.Value)
+		if name ~= TK.Keybind then TK.Keybind = name end
+	end
+end)
+
+----------------------------------------------------------------
+-- SHARED GAME HELPERS
+----------------------------------------------------------------
+local function getHum(plr)
+	local c = plr and plr.Character
+	return c and c:FindFirstChildOfClass("Humanoid")
+end
+local function getRoot(plr)
+	local c = plr and plr.Character
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function getTorso(plr)
+	local c = plr and plr.Character
+	return c and (c:FindFirstChild("Torso") or c:FindFirstChild("UpperTorso"))
+end
+local function torsoTopY(torso)
+	local cf, s = torso.CFrame, torso.Size
+	return torso.Position.Y + 0.5 * (
+		math.abs(cf.RightVector.Y) * s.X +
+		math.abs(cf.UpVector.Y) * s.Y +
+		math.abs(cf.LookVector.Y) * s.Z
+	)
+end
+local function selectedPlayers()
+	local out = {}
+	for _, plr in ipairs(Players_R:GetPlayers()) do
+		if plr ~= LP and SelPlayers[plr.Name] then table.insert(out, plr) end
+	end
+	return out
+end
+
+local LogListeners = {}
+local function AddLog(text)
+	for _, fn in ipairs(LogListeners) do pcall(fn, text) end
+end
+
+----------------------------------------------------------------
+-- ATTACH (Misc) -- sticks your real root to a few studs behind whoever is picked, every frame. Stands down
+-- while the orbit or a support trip owns the root, same as everything else.
+----------------------------------------------------------------
+connect(RunService_R.Heartbeat, function()
+	if not Attach.Enabled or not Attach.Target then return end
+	if orbitActive or supportHold() then return end
+	local tplr = Players_R:FindFirstChild(Attach.Target)
+	local troot = tplr and getRoot(tplr)
+	local root = getRoot(LP)
+	local hum = getHum(LP)
+	if not (troot and root and hum) or hum.Health <= 0 then return end
+	root.CFrame = troot.CFrame * CFrame.new(0, 0, 3)
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+end)
+connect(UIS_R.InputBegan, function(input, gp)
+	if gp or UIS_R:GetFocusedTextBox() then return end
+	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+	if Attach.Keybind ~= "None" and input.KeyCode.Name == Attach.Keybind then
+		Attach.Enabled = not Attach.Enabled
+		local tg = Toggles.tk_attach_enabled
+		if tg then pcall(function() tg:SetValue(Attach.Enabled) end) end
+	end
+end)
+connect(RunService_R.Heartbeat, function()
+	local o = Options.tk_attach_key
+	if o and o.Value then
+		local name = (typeof(o.Value) == "EnumItem") and o.Value.Name or tostring(o.Value)
+		Attach.Keybind = name
+	end
+end)
+
+----------------------------------------------------------------
+-- FLING (Misc) -- ported as given: the repeated CFrame + huge-velocity cycling IS the fling. Never touches the
+-- camera (that part of the source was dropped on request). Stands down while orbit or a support trip is busy.
+----------------------------------------------------------------
+local flingRunning = false
+local flingOrigin = nil
+local function skidFling(targetPlayer)
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = hum and hum.RootPart
+	local tchar = targetPlayer.Character
+	if not (char and hum and root and tchar) then return end
+	local thum = tchar:FindFirstChildOfClass("Humanoid")
+	local troot = thum and thum.RootPart
+	local thead = tchar:FindFirstChild("Head")
+	local handle
+	local acc = tchar:FindFirstChildOfClass("Accessory")
+	if acc then handle = acc:FindFirstChild("Handle") end
+	if thum and thum.Sit then return end
+	if not tchar:FindFirstChildWhichIsA("BasePart") then return end
+
+	local function FPos(basePart, posCF, angCF)
+		local target = CFrame.new(basePart.Position) * posCF * angCF
+		root.CFrame = target
+		pcall(function() char:PivotTo(target) end)
+		root.AssemblyLinearVelocity = Vector3.new(9e7, 9e7 * 10, 9e7)
+		root.AssemblyAngularVelocity = Vector3.new(9e8, 9e8, 9e8)
+	end
+	local function SFBasePart(basePart)
+		local t0 = os.clock()
+		local angle = 0
+		repeat
+			if basePart.AssemblyLinearVelocity.Magnitude < 50 then
+				angle += 100
+				FPos(basePart, CFrame.new(0, 1.5, 0) + thum.MoveDirection * basePart.AssemblyLinearVelocity.Magnitude / 1.25, CFrame.Angles(math.rad(angle), 0, 0))
+				task.wait()
+				FPos(basePart, CFrame.new(0, -1.5, 0) + thum.MoveDirection * basePart.AssemblyLinearVelocity.Magnitude / 1.25, CFrame.Angles(math.rad(angle), 0, 0))
+				task.wait()
+				FPos(basePart, CFrame.new(0, 1.5, 0) + thum.MoveDirection, CFrame.Angles(math.rad(angle), 0, 0))
+				task.wait()
+				FPos(basePart, CFrame.new(0, -1.5, 0) + thum.MoveDirection, CFrame.Angles(math.rad(angle), 0, 0))
+				task.wait()
+			else
+				FPos(basePart, CFrame.new(0, 1.5, thum.WalkSpeed), CFrame.Angles(math.rad(90), 0, 0))
+				task.wait()
+				FPos(basePart, CFrame.new(0, -1.5, -thum.WalkSpeed), CFrame.Angles(0, 0, 0))
+				task.wait()
+				FPos(basePart, CFrame.new(0, 1.5, thum.WalkSpeed), CFrame.Angles(math.rad(90), 0, 0))
+				task.wait()
+				FPos(basePart, CFrame.new(0, -1.5, 0), CFrame.Angles(math.rad(90), 0, 0))
+				task.wait()
+				FPos(basePart, CFrame.new(0, -1.5, 0), CFrame.Angles(0, 0, 0))
+				task.wait()
+			end
+		until os.clock() - t0 > 2 or not Fling.Enabled
+	end
+
+	local savedHeight = workspace.FallenPartsDestroyHeight
+	workspace.FallenPartsDestroyHeight = 0 / 0
+	local bv = Instance.new("BodyVelocity")
+	bv.Velocity = Vector3.zero
+	bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+	bv.Parent = root
+	hum:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
+
+	local ok = pcall(function()
+		if troot then SFBasePart(troot)
+		elseif thead then SFBasePart(thead)
+		elseif handle then SFBasePart(handle) end
+	end)
+	if not ok then warn("[Crimax] fling frame error, continuing") end
+
+	bv:Destroy()
+	hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true)
+	workspace.FallenPartsDestroyHeight = savedHeight
+end
+local function flingLoop()
+	if flingRunning then return end
+	flingRunning = true
+	while alive and Fling.Enabled do
+		if orbitActive or supportHold() then
+			task.wait(0.1)
+		else
+			local tplr = Fling.Target and Players_R:FindFirstChild(Fling.Target)
+			if tplr and tplr.Parent then skidFling(tplr) end
+			task.wait(0.1)
+		end
+	end
+	local char = LP.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if root and flingOrigin then
+		root.CFrame = flingOrigin
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+	flingOrigin = nil
+	flingRunning = false
+end
+startFlingLoop = function()
+	local root = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+	flingOrigin = root and root.CFrame
+	task.spawn(flingLoop)
+end
+connect(UIS_R.InputBegan, function(input, gp)
+	if gp or UIS_R:GetFocusedTextBox() then return end
+	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+	if Fling.Keybind ~= "None" and input.KeyCode.Name == Fling.Keybind then
+		Fling.Enabled = not Fling.Enabled
+		local tg = Toggles.tk_fling_enabled
+		if tg then pcall(function() tg:SetValue(Fling.Enabled) end) end
+		if Fling.Enabled then startFlingLoop() end
+	end
+end)
+connect(RunService_R.Heartbeat, function()
+	local o = Options.tk_fling_key
+	if o and o.Value then
+		local name = (typeof(o.Value) == "EnumItem") and o.Value.Name or tostring(o.Value)
+		Fling.Keybind = name
+	end
+end)
+table.insert(conns, { Disconnect = function()
+	Fling.Enabled = false
+	Attach.Enabled = false
+end })
+
+----------------------------------------------------------------
+-- KNIFE AUTO-CLICK HELPERS
+----------------------------------------------------------------
+local KNIFE_NAME = "Knife"
+local function findKnife(container)
+	if not container then return nil end
+	local fallback
+	for _, t in ipairs(container:GetChildren()) do
+		if t:IsA("Tool") then
+			if t.Name == KNIFE_NAME then return t end
+			if not fallback and t.Name:lower():find("knife") then fallback = t end
+		end
+	end
+	return fallback
+end
+
+----------------------------------------------------------------
+-- ORBIT + DECOY
+----------------------------------------------------------------
+local orbitActive = false
+local angle, cycleTimer, chaosFlip = 0, 0, false
+local decoy, decoyHum, decoyRoot
+local currentTarget, lastTarget = nil, nil
+local touchFlingSign = 1   -- alternates each frame Touch Fling is on, same up/down juddering the original GUI did
+
+local K = { tracks = {}, anims = {}, animCur = nil, isR6 = true }
+
+function K.loadAnims(srcChar)
+	K.anims, K.animCur = {}, nil
+	if not decoyHum then return end
+	K.isR6 = decoyHum.RigType == Enum.HumanoidRigType.R6
+	local D = K.isR6
+		and { idle = 180435571, walk = 180426354, jump = 125750702, fall = 180436148 }
+		or  { idle = 507766666, walk = 507777826, jump = 507765000, fall = 507767968 }
+	local animator = decoyHum:FindFirstChildOfClass("Animator") or Instance.new("Animator", decoyHum)
+	for name, id in pairs(D) do
+		local anim = Instance.new("Animation")
+		anim.AnimationId = "rbxassetid://" .. id
+		local ok, track = pcall(function() return animator:LoadAnimation(anim) end)
+		if ok and track then
+			track.Priority = (name == "idle") and Enum.AnimationPriority.Idle
+				or (name == "walk") and Enum.AnimationPriority.Movement
+				or Enum.AnimationPriority.Action
+			track.Looped = name ~= "jump"
+			K.anims[name] = track
+		end
+	end
+	if K.anims.idle then K.anims.idle:Play(); K.animCur = "idle" end
+end
+
+function K.updateAnim()
+	if not (decoyHum and decoyRoot) or not K.anims.idle then return end
+	local st = decoyHum:GetState()
+	local v = decoyRoot.AssemblyLinearVelocity
+	local speed = Vector3.new(v.X, 0, v.Z).Magnitude
+	local want
+	if st == Enum.HumanoidStateType.Jumping then want = "jump"
+	elseif st == Enum.HumanoidStateType.Freefall then want = "fall"
+	elseif speed > 0.8 then want = "walk"
+	else want = "idle" end
+	if want == "walk" and K.anims.walk then
+		K.anims.walk:AdjustSpeed(math.clamp(speed / (K.isR6 and 14.5 or 16), 0.25, 3))
+	end
+	if want ~= K.animCur then
+		if K.anims[K.animCur] then K.anims[K.animCur]:Stop(0.15) end
+		K.animCur = want
+		if K.anims[want] then K.anims[want]:Play(0.15) end
+	end
+end
+
+local controls = nil
+task.spawn(function()
+	local ok, result = pcall(function()
+		return require(LP:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule")):GetControls()
+	end)
+	if ok then controls = result end
+end)
+function K.getMove()
+	if UIS_R:GetFocusedTextBox() then return Vector3.zero end
+	local mv = Vector3.zero
+	if controls then
+		local ok, v = pcall(function() return controls:GetMoveVector() end)
+		if ok and typeof(v) == "Vector3" then mv = v end
+	end
+	if mv.Magnitude < 0.01 then
+		local function down(k) return UIS_R:IsKeyDown(k) and 1 or 0 end
+		local x = down(Enum.KeyCode.D) - down(Enum.KeyCode.A)
+		local z = down(Enum.KeyCode.S) - down(Enum.KeyCode.W)
+		if x ~= 0 or z ~= 0 then mv = Vector3.new(x, 0, z).Unit end
+	end
+	return mv
+end
+
+local PRED = { maxSpeed = 150, pingMult = 1.2, extra = 0.05, minLead = 0.06, maxLead = 0.6 }
+local dispPing = 0
+task.spawn(function()
+	while alive do
+		local ok, p = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+		if ok then dispPing += (p - dispPing) * 0.2 end
+		task.wait(0.5)
+	end
+end)
+
+function K.updateTrack(plr, root, now)
+	local pos = root.Position
+	local tr = K.tracks[plr]
+	if not tr then K.tracks[plr] = { pos = pos, t = now, vel = Vector3.zero }; return end
+	local dt = now - tr.t
+	local moved = (pos - tr.pos).Magnitude
+	if moved > 0.02 and dt > 1e-3 then
+		local v = (pos - tr.pos) / dt
+		if dt > 0.4 or v.Magnitude > PRED.maxSpeed * 2 then tr.vel = Vector3.zero
+		else tr.vel = tr.vel:Lerp(v, 1 - math.exp(-dt * 18)) end
+		tr.pos, tr.t = pos, now
+	elseif dt > 0.25 then
+		tr.vel = tr.vel * 0.7
+	end
+end
+function K.predictedCenter(plr, root, now)
+	local tr = K.tracks[plr]
+	local vel = tr and tr.vel or Vector3.zero
+	local rv = root.AssemblyLinearVelocity
+	if vel.Magnitude < 1 and rv.Magnitude > 2 then vel = rv end
+	if vel.Magnitude > PRED.maxSpeed then vel = vel.Unit * PRED.maxSpeed end
+	local lead = math.clamp((dispPing / 1000) * PRED.pingMult + PRED.extra, PRED.minLead, PRED.maxLead)
+	lead *= (TK.Prediction / 100)
+	local since = tr and math.min(now - tr.t, 0.1) or 0
+	local v = Vector3.new(vel.X, vel.Y * 0.5, vel.Z)
+	return root.Position + v * (lead + since), vel
+end
+
+K.rayParams = RaycastParams.new()
+K.rayParams.FilterType = Enum.RaycastFilterType.Exclude
+K.rayParams.IgnoreWater = true
+K.rayT = 0
+function K.refreshRay(now)
+	if now - K.rayT < 0.4 then return end
+	K.rayT = now
+	local list = {}
+	for _, p in ipairs(Players_R:GetPlayers()) do
+		if p.Character then table.insert(list, p.Character) end
+	end
+	if decoy then table.insert(list, decoy) end
+	K.rayParams.FilterDescendantsInstances = list
+end
+function K.groundY(x, y, z)
+	local res = workspace:Raycast(Vector3.new(x, y + 1, z), Vector3.new(0, -300, 0), K.rayParams)
+	return res and res.Position.Y or nil
+end
+function K.standH(plr, troot)
+	local h = getHum(plr)
+	if h and h.RigType == Enum.HumanoidRigType.R15 then return h.HipHeight + troot.Size.Y / 2 end
+	return 3
+end
+
+local hidden, hiddenNameMode = {}, nil
+local function applyHide()
+	local char = LP.Character
+	if not char then return end
+	for _, d in ipairs(char:GetDescendants()) do
+		if hidden[d] == nil and not d:FindFirstAncestor("CrimaxDecoyMarker") then
+			if d:IsA("BasePart") or d:IsA("Decal") or d:IsA("Texture") then
+				hidden[d] = d.Transparency
+				d.Transparency = 1
+			end
+		end
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum and hiddenNameMode == nil then
+		hiddenNameMode = hum.DisplayDistanceType
+		hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+	end
+end
+local function restoreReal()
+	for inst, original in pairs(hidden) do
+		if inst.Parent then inst.Transparency = original end
+	end
+	table.clear(hidden)
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum and hiddenNameMode ~= nil then hum.DisplayDistanceType = hiddenNameMode end
+	hiddenNameMode = nil
+end
+
+local function stopOrbit(teleportBack)
+	restoreReal()
+	local char = LP.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if teleportBack and root and decoyRoot then
+		root.CFrame = decoyRoot.CFrame
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+	if hum then hum.PlatformStand = false end
+	if decoy then decoy:Destroy() end
+	decoy, decoyHum, decoyRoot = nil, nil, nil
+	K.anims, K.animCur = {}, nil
+	orbitActive = false
+	if currentTarget then lastTarget = currentTarget end
+	currentTarget = nil
+end
+
+local function startOrbit(targets)
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not (hum and root) or hum.Health <= 0 then return false end
+
+	char.Archivable = true
+	decoy = char:Clone()
+	decoy.Name = "CrimaxDecoy"
+	for _, d in ipairs(decoy:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") or d:IsA("Tool") then d:Destroy()
+		elseif d:IsA("BasePart") then d.Anchored = false end
+	end
+	decoyHum = decoy:FindFirstChildOfClass("Humanoid")
+	decoyRoot = decoy:FindFirstChild("HumanoidRootPart")
+	decoyHum.PlatformStand = false
+	decoyHum.Sit = false
+	if decoyHum.WalkSpeed < 1 then decoyHum.WalkSpeed = 16 end
+	if decoyHum.UseJumpPower then
+		if decoyHum.JumpPower < 1 then decoyHum.JumpPower = 50 end
+	elseif decoyHum.JumpHeight < 1 then
+		decoyHum.JumpHeight = 7.2
+	end
+	decoy:PivotTo(root.CFrame)
+	decoy.Parent = workspace
+	K.loadAnims(char)
+
+	applyHide()
+	hum.PlatformStand = true
+	angle, cycleTimer = 0, 0
+	currentTarget = (lastTarget and table.find(targets, lastTarget)) and lastTarget or nil
+	orbitActive = true
+	return true
+end
+
+connect(RunService_R.Stepped, function()
+	if not orbitActive then return end
+	local char = LP.Character
+	if not char then return end
+	applyHide()
+	for _, p in ipairs(char:GetChildren()) do
+		if p:IsA("BasePart") then p.CanCollide = false end
+	end
+end)
+
+----------------------------------------------------------------
+-- STOMP
+----------------------------------------------------------------
+local STOMP_REMOTE_NAME = "MainEvent"
+local STOMP_ACTION = "Stomp"
+local STOMP_START_DELAY = 0.25
+local STOMP_GAP = 0.3
+local KNOCK_TIMEOUT = 20
+local HOLD_TIMEOUT = 30
+local STOMP_CAMERA_ON_REAL = true
+local PRESS_WAIT = 1.5
+local STOMP_KEY_HOLD = 0.08
+local DEAD_STAND_OFFSET = 3
+
+local fpp, keyDown, keyUp = nil, nil, nil
+pcall(function()
+	local env = getfenv()
+	fpp, keyDown, keyUp = env.fireproximityprompt, env.keypress, env.keyrelease
+end)
+local VIM = nil
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
+
+local function promptPosition(d)
+	local parent = d.Parent
+	if parent and parent:IsA("BasePart") then return parent.Position end
+	if parent and parent:IsA("Attachment") then return parent.WorldPosition end
+end
+local function findPrompt(targetPlr)
+	local root = getRoot(LP)
+	if not root then return nil end
+	local tchar = targetPlr and targetPlr.Character
+	local best, bestScore = nil, math.huge
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then
+			local pos = promptPosition(d)
+			if pos then
+				local dist = (pos - root.Position).Magnitude
+				local onTarget = tchar ~= nil and d:IsDescendantOf(tchar)
+				if d.Enabled and dist <= d.MaxActivationDistance + 5 then
+					local score = dist
+					if onTarget then score -= 1000 end
+					if d.KeyboardKeyCode ~= Enum.KeyCode.E then score += 5000 end
+					if score < bestScore then best, bestScore = d, score end
+				end
+			end
+		end
+	end
+	return best
+end
+local function firePrompt(prompt)
+	local oldLOS = prompt.RequiresLineOfSight
+	prompt.RequiresLineOfSight = false
+	if fpp then
+		fpp(prompt)
+	else
+		prompt:InputHoldBegin()
+		task.wait(math.max(prompt.HoldDuration, 0) + 0.1)
+		prompt:InputHoldEnd()
+	end
+	if prompt.Parent then prompt.RequiresLineOfSight = oldLOS end
+end
+local function resolveRemote()
+	return RS:FindFirstChild(STOMP_REMOTE_NAME, true)
+end
+local keyHeld = false
+local windowFocused = true
+connect(UIS_R.WindowFocused, function() windowFocused = true end)
+connect(UIS_R.WindowFocusReleased, function() windowFocused = false end)
+local function sendKeyE(backend, down)
+	if backend == "keypress" then
+		if down then keyDown(0x45) else keyUp(0x45) end
+	else
+		VIM:SendKeyEvent(down, Enum.KeyCode.E, false, game)
+	end
+end
+local function releaseKeyE()
+	if keyUp then pcall(keyUp, 0x45) end
+	if VIM then pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game) end) end
+	keyHeld = false
+end
+local function pressKeyE(holdTime)
+	if not windowFocused then return false, "window not focused" end
+	if UIS_R:GetFocusedTextBox() then return false, "textbox focused" end
+	if keyHeld then return false, "already held" end
+	local backends = {}
+	if keyDown and keyUp then table.insert(backends, "keypress") end
+	if VIM then table.insert(backends, "VIM") end
+	if #backends == 0 then return false, "no key-input API" end
+	holdTime = math.max(holdTime or 0.08, 0.05)
+	local lastErr = "unknown"
+	for _, b in ipairs(backends) do
+		keyHeld = true
+		local okDown, errDown = pcall(sendKeyE, b, true)
+		if okDown then task.wait(holdTime) end
+		local okUp, errUp = pcall(sendKeyE, b, false)
+		if not okUp then okUp = pcall(sendKeyE, b, false) end
+		keyHeld = false
+		if okDown and okUp then return true, b end
+		lastErr = b .. ": " .. tostring(okDown and errUp or errDown)
+		releaseKeyE()
+	end
+	return false, lastErr
+end
+local function stompLanded(plr)
+	local c = plr.Character
+	if not (c and c.Parent) then return true end
+	if c:GetAttribute("Dead") == true or c:GetAttribute("Stomped") == true then return true end
+	local h = c:FindFirstChildOfClass("Humanoid")
+	if not h then return true end
+	if not (c:FindFirstChild("Torso") or c:FindFirstChild("UpperTorso")) then return true end
+	return h:GetState() == Enum.HumanoidStateType.Dead
+end
+local function tryMethod(method, plr)
+	if method == "Prompt" then
+		local p = findPrompt(plr)
+		if p then firePrompt(p); return "prompt" end
+	elseif method == "Remote" then
+		local r = resolveRemote()
+		if r and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction") or r:IsA("UnreliableRemoteEvent")) then
+			if r:IsA("RemoteFunction") then
+				task.spawn(function() pcall(function() r:InvokeServer(STOMP_ACTION) end) end)
+			else
+				r:FireServer(STOMP_ACTION)
+			end
+			return "remote"
+		end
+	elseif method == "Key" then
+		local ok = pressKeyE(STOMP_KEY_HOLD)
+		if ok then return "key" end
+	end
+	return nil
+end
+local function pressOnce(plr, maxWait, skip, knockedSet)
+	local setting = TK.StompMethod
+	local order
+	if setting == "Auto" then order = { "Remote", "Prompt", "Key" }
+	elseif setting == "Remote" then order = { "Remote" }
+	else order = { setting } end
+	local t0 = os.clock()
+	repeat
+		for _, m in ipairs(order) do
+			if not (skip and skip[m]) then
+				local used = tryMethod(m, plr)
+				if used then return used, m end
+			end
+		end
+		task.wait(0.1)
+	until os.clock() - t0 >= maxWait or not (alive and TK.Enabled and knockedSet[plr])
+	return nil
+end
+local function stompPlayer(plr, knockedSet)
+	local presses = TK.StompPresses
+	local fired, usedMethod, landed = 0, nil, false
+	local tried, fails = {}, {}
+	local settle = math.max(STOMP_GAP, (dispPing / 1000) * 2 + 0.15)
+	for i = 1, presses do
+		if not (alive and TK.Enabled) then break end
+		if stompLanded(plr) then landed = true; break end
+		local used, name = pressOnce(plr, i == 1 and PRESS_WAIT or 0.3, tried, knockedSet)
+		if used then
+			fired += 1
+			usedMethod = used
+			task.wait(settle)
+			if stompLanded(plr) then landed = true; break end
+			fails[name] = (fails[name] or 0) + 1
+			if fails[name] >= 2 then tried[name] = true end
+		else
+			break
+		end
+	end
+	if landed then
+		AddLog("Stomped " .. plr.Name .. " (" .. fired .. " presses, " .. tostring(usedMethod) .. ")")
+	end
+	return landed, fired
+end
+
+----------------------------------------------------------------
+-- KNOCK / HOLD TRACKING
+----------------------------------------------------------------
+local knocked = {}
+local handled = {}
+local lastSeen = {}
+local stomping = false
+local stompJob = nil
+local holdTarget, holdSince = nil, 0
+
+local function resetTracking()
+	table.clear(knocked); table.clear(handled); table.clear(lastSeen); table.clear(K.tracks)
+	stomping, stompJob, holdTarget = false, nil, nil
+end
+
+local function deadStandPos(plr)
+	local torso = getTorso(plr)
+	if torso and torso.Parent then
+		return Vector3.new(torso.Position.X, torsoTopY(torso) + DEAD_STAND_OFFSET, torso.Position.Z)
+	end
+	local seen = lastSeen[plr]
+	if seen then return Vector3.new(seen.pos.X, seen.top + DEAD_STAND_OFFSET, seen.pos.Z) end
+end
+local function knockState(plr, knockHp)
+	local c, h = plr.Character, getHum(plr)
+	if not (c and h) then return false end
+	if c:GetAttribute("Dead") == true then return false end
+	local a = c:GetAttribute("Knocked")
+	if a ~= nil then
+		if a ~= true then return false end
+		local bd = c:FindFirstChild("BD")
+		if bd and bd:FindFirstChild("CarriedDebug") then return false end
+		return true
+	end
+	return h.Health < knockHp
+end
+local function updateTracking(targets, knockHp, autoStomp)
+	for _, plr in ipairs(targets) do
+		local torso = getTorso(plr)
+		if torso and torso.Parent then lastSeen[plr] = { pos = torso.Position, top = torsoTopY(torso) } end
+	end
+	if not autoStomp then
+		table.clear(knocked)
+		stomping, stompJob, holdTarget = false, nil, nil
+		return
+	end
+	for _, plr in ipairs(targets) do
+		local c = plr.Character
+		if getHum(plr) then
+			if c and c:GetAttribute("Dead") == true then
+				knocked[plr] = nil
+			elseif knockState(plr, knockHp) then
+				if not handled[plr] and not knocked[plr] then
+					knocked[plr] = { t = os.clock() }
+					AddLog(plr.Name .. " knocked")
+				end
+			else
+				knocked[plr] = nil
+				handled[plr] = nil
+			end
+		end
+	end
+	for plr, k in pairs(knocked) do
+		if not table.find(targets, plr) then
+			knocked[plr] = nil
+		elseif os.clock() - k.t > KNOCK_TIMEOUT then
+			knocked[plr] = nil
+			handled[plr] = true
+		end
+	end
+end
+
+----------------------------------------------------------------
+-- CSYNC (OP csync): your REPLICATED position gets thrown to a huge, cycling coordinate every frame, then restored
+-- again right before it renders, so locally nothing changes but the server never sees you standing still where
+-- you actually are. Ported from Scythe.cc's own OP csync block. Call CSync.hide(root) every single frame you want
+-- to stay hidden -- it only displaces for the ONE frame it's called in; stop calling it and the next render just
+-- shows your true position again, nothing to undo.
+----------------------------------------------------------------
+local CSync = {}
+do
+	local CSYNC_DIST, CSYNC_VERTICAL, CSYNC_JITTER, CSYNC_NUDGE = 999 * 1000000000, true, true, 1
+	local CS_ALL, CS_FLAT = {}, {}
+	for x = -1, 1 do
+		for y = -1, 1 do
+			for z = -1, 1 do
+				if x ~= 0 or y ~= 0 or z ~= 0 then
+					CS_ALL[#CS_ALL + 1] = Vector3.new(x, y, z).Unit
+					local flat = Vector3.new(x, 0, z)
+					if flat.Magnitude > 0.01 then CS_FLAT[#CS_FLAT + 1] = flat.Unit end
+				end
+			end
+		end
+	end
+	do
+		local seen, out = {}, {}
+		for _, v in ipairs(CS_FLAT) do
+			local k = ("%.3f,%.3f"):format(v.X, v.Z)
+			if not seen[k] then seen[k] = true; out[#out + 1] = v end
+		end
+		CS_FLAT = out
+	end
+	local function csStride(len)
+		for st = math.floor(len / 2) + 1, len - 1 do
+			local a, b = st, len
+			while b ~= 0 do a, b = b, a % b end
+			if a == 1 then return st end
+		end
+		return 1
+	end
+	local allStride, flatStride, allIdx, flatIdx = csStride(#CS_ALL), csStride(#CS_FLAT), 0, 0
+	local function csyncRandVel(mag)
+		local v = Vector3.new(math.random() * 2 - 1, math.random() * 2 - 1, math.random() * 2 - 1)
+		if v.Magnitude < 0.01 then v = Vector3.new(1, 0, 0) end
+		return v.Unit * mag
+	end
+
+	function CSync.point(fromPos)
+		local dir
+		if CSYNC_VERTICAL then
+			allIdx = (allIdx + allStride - 1) % #CS_ALL + 1
+			dir = CS_ALL[allIdx]
+		else
+			flatIdx = (flatIdx + flatStride - 1) % #CS_FLAT + 1
+			dir = CS_FLAT[flatIdx]
+		end
+		local dist = CSYNC_JITTER and (CSYNC_DIST * (0.85 + math.random() * 0.15)) or CSYNC_DIST
+		return fromPos + dir * dist
+	end
+
+	local pending
+	local function putBack()
+		local p = pending
+		pending = nil
+		if p and p.root and p.root.Parent then
+			p.root.CFrame = p.cf
+			if p.vel then p.root.AssemblyLinearVelocity = p.vel end
+			if p.angVel then p.root.AssemblyAngularVelocity = p.angVel end
+		end
+	end
+
+	function CSync.hide(root)
+		if not (root and root.Parent) then return end
+		pending = { root = root, cf = root.CFrame, vel = root.AssemblyLinearVelocity, angVel = root.AssemblyAngularVelocity }
+		local to = CSync.point(root.Position)
+		root.CFrame = CFrame.new(to)
+		root.AssemblyLinearVelocity = csyncRandVel(CSYNC_NUDGE)
+		root.AssemblyAngularVelocity = csyncRandVel(0.25)
+	end
+
+	local STEP = "CrimaxCsyncRestore"
+	pcall(function() RunService_R:UnbindFromRenderStep(STEP) end)
+	RunService_R:BindToRenderStep(STEP, Enum.RenderPriority.First.Value + 1, putBack)
+	table.insert(conns, { Disconnect = function() pcall(function() RunService_R:UnbindFromRenderStep(STEP) end) end })
+end
+
+----------------------------------------------------------------
+-- SUPPORT: SHOP TRIPS, AUTO ARMOR, AUTO ICECREAM, SHOP TAB
+----------------------------------------------------------------
+-- A trip teleports the real character next to the shop item, clicks its ClickDetector,
+-- and puts you back. The server validates click distance from where it sees you, so
+-- the character stays parked at the item (no void hiding) until the buy is confirmed.
+local Support = { busy = false, eating = false }
+-- Anything that moves your root (Autokill's orbit/stomp, the knife auto-click) checks this ONE function instead
+-- of Support.busy directly, so a support trip (buying armor/icecream) AND the icecream-healing csync hide both
+-- make Autokill stand down the same way, and it picks back up by itself the instant either one finishes.
+local function supportHold() return Support.busy or Support.eating or gunReloading end
+local EAT_CLICKS, EAT_GAP = 2, 0.5
+
+local function norm(n) return (tostring(n):lower():gsub("[%[%]%s%-_]", "")) end
+
+local function findShopItem(name, fuzzy)
+	local want = norm(name)
+	local ig = workspace:FindFirstChild("Ignored")
+	local shop = ig and ig:FindFirstChild("Shop")
+	local roots = {}
+	if shop then roots[#roots + 1] = shop end
+	if ig then roots[#roots + 1] = ig end
+	roots[#roots + 1] = workspace
+	local loose
+	for _, root in ipairs(roots) do
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("Model") or d:IsA("BasePart") then
+				local n = norm(d.Name)
+				local exact = (n == want)
+				if exact or (fuzzy and not loose and n:find(want, 1, true)) then
+					local det = d:FindFirstChildWhichIsA("ClickDetector", true)
+					local part = d:IsA("BasePart") and d or (d:FindFirstChild("Head") or d:FindFirstChildWhichIsA("BasePart", true))
+					if det and part then
+						local info = { part = part, det = det, model = d }
+						if exact then return info end
+						loose = info
+					end
+				end
+			end
+		end
+		if loose then return loose end
+	end
+	return loose
+end
+
+local function playerArmor()
+	local attr = tonumber(LP:GetAttribute("Armor"))
+	if attr then return attr end
+	local c = LP.Character
+	if not c then return nil end
+	local ca = tonumber(c:GetAttribute("Armor"))
+	if ca then return ca end
+	for _, holder in ipairs({ c:FindFirstChild("BD"), c:FindFirstChild("BodyEffects") }) do
+		local a = holder and holder:FindFirstChild("Armor")
+		if a and a:IsA("ValueBase") then return tonumber(a.Value) end
+	end
+	local a = c:FindFirstChild("Armor", true)
+	if a and a:IsA("ValueBase") then return tonumber(a.Value) end
+	return nil
+end
+local function healthPct()
+	local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.MaxHealth <= 0 then return nil end
+	return hum.Health / hum.MaxHealth * 100
+end
+
+local fireclick = (typeof(fireclickdetector) == "function") and fireclickdetector or nil
+
+local function waitAlive(t)
+	local t0 = os.clock()
+	repeat
+		local h, r = getHum(LP), getRoot(LP)
+		if h and r and h.Health > 0 then return true end
+		task.wait()
+	until os.clock() - t0 > t or not alive
+	return false
+end
+
+-- o = { item, fuzzy, status, clicks, done }
+--   done(): optional, returns true once the purchase is confirmed (clicks again until then, max 5)
+--   clicks: how many clicks to send when there's no done() check
+local function supportTrip(o)
+	if not waitAlive(3) then return false end
+	local info = findShopItem(o.item, o.fuzzy)
+	if not info then
+		notify("Shop: couldn't find '" .. o.item .. "'", 4)
+		return false
+	end
+	if not fireclick then
+		notify("Shop: this executor has no fireclickdetector", 4)
+		return false
+	end
+
+	local char = LP.Character
+	local root = getRoot(LP)
+	if not root then return false end
+	local origin = root.CFrame
+	local dest = CFrame.new(info.part.Position + Vector3.new(0, 3, 0))
+	local settle = math.max(0.2, (dispPing / 1000) * 2 + 0.1)
+
+	Status.text = o.status
+	local function stay(t, cf)
+		local t0 = os.clock()
+		while alive and os.clock() - t0 < t do
+			local h, r = getHum(LP), getRoot(LP)
+			if not (h and r and h.Health > 0) then return false end
+			r.CFrame = cf
+			r.AssemblyLinearVelocity = Vector3.zero
+			r.AssemblyAngularVelocity = Vector3.zero
+			RunService_R.Heartbeat:Wait()
+		end
+		return alive
+	end
+
+	local ok = stay(settle, dest)
+	local fired = 0
+	local maxClicks = o.done and 5 or (o.clicks or 1)
+	while ok and fired < maxClicks do
+		if o.done and o.done() then break end
+		pcall(fireclick, info.det)
+		fired += 1
+		ok = stay(settle + 0.15, dest)
+	end
+	local success = ok and fired > 0 and (not o.done or o.done() == true)
+
+	if LP.Character == char then stay(0.1, origin) end
+	Status.text = nil
+	return success
+end
+
+local function runTrip(o, after, claimed)
+	task.spawn(function()
+		if not claimed then
+			local t0 = os.clock()
+			while Support.busy and alive and os.clock() - t0 < 5 do task.wait(0.1) end
+			if Support.busy then notify("Shop: busy, try again", 2.5); return end
+			Support.busy = true
+		end
+		local s, res = pcall(supportTrip, o)
+		if not s then warn("[Crimax] shop trip failed: " .. tostring(res)) end
+		Status.text = nil
+		Support.busy = false
+		if after then pcall(after, s and res == true) end
+	end)
+end
+
+local function claimBusy()
+	if Support.busy then return false end
+	Support.busy = true
+	return true
+end
+
+-- Icecream: grab it from the backpack, equip it, click it twice per icecream. While actually eating (not while
+-- buying -- that still needs the shop to see your real position), the character is hidden the same way Scythe.cc's
+-- "OP csync" hides you: every frame your true CFrame gets thrown out to a far, cycling point and then restored
+-- again before it renders, so locally nothing changes but the server never sees you standing still in the open.
+-- It keeps buying + eating until health is back at or above the threshold, or it runs out of ways to get more.
+local function iceTool(container)
+	if not container then return nil end
+	for _, t in ipairs(container:GetChildren()) do
+		if t:IsA("Tool") and norm(t.Name):find("icecream", 1, true) then return t end
+	end
+end
+local function iceCount()
+	local n = 0
+	for _, c in ipairs({ LP:FindFirstChildOfClass("Backpack"), LP.Character }) do
+		if c then
+			for _, t in ipairs(c:GetChildren()) do
+				if t:IsA("Tool") and norm(t.Name):find("icecream", 1, true) then n += 1 end
+			end
+		end
+	end
+	return n
+end
+
+local hideConn = nil
+local savedFallHeight = nil
+local function startHiding()
+	if hideConn then return end
+	-- CSync.hide throws your root up to ~999,000,000,000 studs away, in whichever of the 26 cube directions
+	-- comes up next -- some of those point straight down. Roblox destroys any part whose Y drops below
+	-- FallenPartsDestroyHeight the instant physics sees it there, which is BEFORE putBack's RenderStepped restore
+	-- runs. Without this guard, a downward cycle deletes your HumanoidRootPart mid-displacement -- nothing left to
+	-- restore, character ragdolls with no root, and you fall through everything into the void. NaN-ing the height
+	-- for the whole hiding window (same trick Fling already uses above) removes that window entirely.
+	savedFallHeight = workspace.FallenPartsDestroyHeight
+	workspace.FallenPartsDestroyHeight = 0 / 0
+	hideConn = RunService_R.Heartbeat:Connect(function()
+		local r = getRoot(LP)
+		if r then CSync.hide(r) end
+	end)
+end
+local function stopHiding()
+	if hideConn then hideConn:Disconnect(); hideConn = nil end
+	if savedFallHeight ~= nil then
+		workspace.FallenPartsDestroyHeight = savedFallHeight
+		savedFallHeight = nil
+	end
+end
+
+local function eatOne()
+	local char, hum = LP.Character, getHum(LP)
+	if not (char and hum) or hum.Health <= 0 then return false end
+	local tool = iceTool(LP:FindFirstChildOfClass("Backpack")) or iceTool(char)
+	if not tool then return false end
+	if tool.Parent ~= char then hum:EquipTool(tool) end
+	local t0 = os.clock()
+	while alive and tool.Parent ~= char and os.clock() - t0 < 1 do task.wait() end
+	if tool.Parent ~= char then return false end
+	task.wait(0.1)
+	for _ = 1, EAT_CLICKS do
+		if not (alive and tool.Parent == char) then break end
+		pcall(function() tool:Activate() end)
+		task.wait(EAT_GAP)
+	end
+	return true
+end
+
+local armorCool, iceCool, armorWarned = 0, 0, false
+
+local function healWithIcecream(threshold)
+	Support.eating = true
+	task.spawn(function()
+		local fails = 0
+		while alive and Misc.SemiGodmode and Misc.AutoIcecream do
+			local h = healthPct()
+			local hum = getHum(LP)
+			if not hum or hum.Health <= 0 or not h or h >= threshold then break end
+
+			if iceCount() == 0 then
+				stopHiding()   -- the buy needs the shop to actually see you there
+				Support.busy = true
+				local before = iceCount()
+				local ok = supportTrip({
+					item = "IceCream", fuzzy = true, status = "Buying icecream",
+					done = function() return iceCount() > before end,
+				})
+				Support.busy = false
+				if not ok then
+					fails += 1
+					if fails >= 3 then notify("Auto heal: can't get more icecream", 4) break end
+					task.wait(1)
+				else
+					fails = 0
+				end
+			else
+				startHiding()
+				if not eatOne() then break end
+			end
+		end
+		stopHiding()
+		Support.eating = false
+		iceCool = os.clock() + 1
+	end)
+end
+
+local function supportTick()
+	if not Misc.SemiGodmode or Support.busy or Support.eating then return end
+	local hum = getHum(LP)
+	if not hum or hum.Health <= 0 then return end
+	local now = os.clock()
+
+	if Misc.AutoArmor and now >= armorCool then
+		local a = playerArmor()
+		if a == nil then
+			if not armorWarned then
+				armorWarned = true
+				notify("Auto armor: couldn't read your armor value", 5)
+			end
+		elseif a < Misc.ArmorBelow then
+			Support.busy = true
+			runTrip({
+				item = "Full Armor", fuzzy = true, status = "Buying armor",
+				done = function() return (playerArmor() or 0) > a end,
+			}, function(ok) armorCool = os.clock() + (ok and 0.5 or 5) end, true)
+			return
+		end
+	end
+
+	if Misc.AutoIcecream and now >= iceCool then
+		local h = healthPct()
+		if h and h < Misc.IcecreamBelow then
+			healWithIcecream(Misc.IcecreamBelow)
+		end
+	end
+end
+connect(RunService_R.Heartbeat, supportTick)
+
+-- Shop tab buy button
+function ShopAPI.buy(label)
+	runTrip({ item = label, fuzzy = false, status = "Buying " .. label, clicks = 1 },
+		function(ok) notify(ok and ("Bought " .. label) or ("Couldn't buy " .. label), 2.5) end)
+end
+
+-- Get Tac on respawn
+connect(LP.CharacterAdded, function()
+	armorWarned = false
+	if not Shop.TacOnRespawn then return end
+	local claimed = claimBusy()
+	task.spawn(function()
+		task.wait(0.1)
+		runTrip({ item = TAC_ITEM, fuzzy = false, status = "Getting tac", clicks = 1 }, nil, claimed)
+	end)
+end)
+
+----------------------------------------------------------------
+-- KNIFE AUTO-CLICK LOOP
+----------------------------------------------------------------
+local knifeTimer, equipTimer = 0, 0
+local EQUIP_RETRY = 0.25
+connect(RunService_R.Heartbeat, function(dt)
+	if not (TK.Enabled and TK.AutoClick and TK.Mode == "Knife") then
+		knifeTimer = 0
+		return
+	end
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (char and hum) or hum.Health <= 0 then return end
+
+	local held = findKnife(char)
+	if not held then
+		knifeTimer = 0
+		if supportHold() then return end
+		equipTimer -= dt
+		if equipTimer <= 0 then
+			equipTimer = EQUIP_RETRY
+			local tool = findKnife(LP:FindFirstChildOfClass("Backpack"))
+			if tool then hum:EquipTool(tool) end
+		end
+		return
+	end
+
+	if not orbitActive then return end
+	if stomping or holdTarget or supportHold() then
+		knifeTimer = 0
+		return
+	end
+	knifeTimer += dt
+	if knifeTimer >= TK.ClickInterval then
+		knifeTimer = 0
+		held:Activate()
+	end
+end)
+
+----------------------------------------------------------------
+-- GUN METHOD
+-- Aims by sending the same "UpdateMousePos" the game itself sends every time your mouse moves (the server
+-- reads this to know where you're aiming), then Activates the held gun -- same as a real player aiming and
+-- clicking. Fire rate and reload time come straight from the game's own weapon table (GUNS, near the top).
+-- Reload fires the real "Reload" remote and hides you with CSync for the wait, same pattern as the icecream
+-- heal's hiding, and shows "Reloading..." under the cursor via the same Status label the rest of the UI uses.
+----------------------------------------------------------------
+local function findTool(container, name)
+	local t = container and container:FindFirstChild(name)
+	return (t and t:IsA("Tool")) and t or nil
+end
+
+local function updateMousePos(aimPos, fromPos)
+	local r = resolveRemote()
+	if r then pcall(function() r:FireServer("UpdateMousePos", aimPos, CFrame.new(fromPos, aimPos)) end) end
+end
+
+local function doReloadGun(tool)
+	gunReloading = true
+	Status.text = "Reloading"
+	startHiding()
+	local r = resolveRemote()
+	if r then pcall(function() r:FireServer("Reload", tool) end) end
+	local spec = GUNS[tool.Name]
+	local dur = (spec and spec.ReloadTime or 2) + 1
+	local t0 = os.clock()
+	while alive and os.clock() - t0 < dur do
+		local a = tonumber(tool:GetAttribute("Ammo"))
+		if a and a > 0 then break end
+		task.wait(0.1)
+	end
+	stopHiding()
+	Status.text = nil
+	gunReloading = false
+end
+
+local gunTimer = 0
+local gunBuying = false
+local gunBuyCooldown = 0
+connect(RunService_R.Heartbeat, function(dt)
+	if not (TK.Enabled and TK.Mode == "Gun") then
+		gunTimer = 0
+		return
+	end
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (char and hum) or hum.Health <= 0 then return end
+
+	local gunName = TK.Gun
+	if not gunName then return end
+
+	local held = findTool(char, gunName)
+	if not held then
+		gunTimer = 0
+		local backpackTool = findTool(LP:FindFirstChildOfClass("Backpack"), gunName)
+		if backpackTool then
+			if not supportHold() then hum:EquipTool(backpackTool) end
+			return
+		end
+		-- not in hand or in the backpack: this covers both "never bought it" and "just respawned" -- buy it from
+		-- the shop the same way the icecream heal does, so switching to a gun you don't own (or dying) gets you one.
+		if not gunBuying and os.clock() >= gunBuyCooldown then
+			gunBuying = true
+			Support.busy = true
+			task.spawn(function()
+				local ok = supportTrip({
+					item = gunName, fuzzy = true, status = "Buying " .. gunName,
+					done = function() return findTool(LP.Character, gunName) ~= nil or findTool(LP:FindFirstChildOfClass("Backpack"), gunName) ~= nil end,
+				})
+				Support.busy = false
+				gunBuying = false
+				gunBuyCooldown = os.clock() + (ok and 0 or 5)
+				if not ok then notify("Couldn't buy " .. gunName, 3) end
+			end)
+		end
+		return
+	end
+
+	if not orbitActive then return end
+	if stomping or holdTarget or supportHold() then
+		gunTimer = 0
+		-- the game's own automatic-fire loop (if the weapon has one) only stops once the tool leaves your hand --
+		-- our script just stops SCHEDULING shots otherwise, which isn't the same thing.
+		if held.Parent == char then pcall(function() hum:UnequipTools() end) end
+		return
+	end
+
+	local ammo = tonumber(held:GetAttribute("Ammo"))
+	if ammo and ammo <= 0 then
+		if not gunReloading then task.spawn(doReloadGun, held) end
+		return
+	end
+
+	local spec = GUNS[gunName]
+	local interval = spec and (1 / math.max(spec.FireRate, 0.1)) or 0.2
+	gunTimer += dt
+	if gunTimer < interval then return end
+	gunTimer = 0
+
+	local target = currentTarget
+	local troot = target and getRoot(target)
+	local root = getRoot(LP)
+	if not (troot and root) then return end
+	local now = os.clock()
+	local center = K.predictedCenter(target, troot, now)
+	local aimPos = center + Vector3.new(0, 1.5, 0)
+
+	task.spawn(function()
+		updateMousePos(aimPos, root.Position)
+		task.wait()
+		if held.Parent == char then pcall(function() held:Activate() end) end
+	end)
+end)
+
+----------------------------------------------------------------
+-- MAIN ORBIT / STOMP LOOP
+----------------------------------------------------------------
+local resuming = false
+connect(RunService_R.Heartbeat, function(dt)
+	if not alive then return end
+	if supportHold() and TK.Enabled and orbitActive then return end
+
+	if not TK.Enabled then
+		if orbitActive then stopOrbit(true) end
+		resetTracking()
+		return
+	end
+
+	local targets = selectedPlayers()
+	if #targets == 0 then
+		if orbitActive then stopOrbit(true) end
+		resetTracking()
+		return
+	end
+
+	local knockHp = TK.KnockedHP
+	local autoStomp = TK.AutoStomp
+	updateTracking(targets, knockHp, autoStomp)
+
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+
+	if not orbitActive then
+		if resuming or supportHold() then return end
+		if char and char.Parent and hum and root and hum.Health > 0 then
+			resuming = true
+			task.delay(0.2, function()
+				resuming = false
+				if alive and TK.Enabled and not orbitActive and not supportHold() then
+					if startOrbit(selectedPlayers()) then AddLog("Crimax started") end
+				end
+			end)
+		end
+		return
+	end
+
+	if not (root and hum and decoyRoot) or hum.Health <= 0 then return end
+
+	local now = os.clock()
+	for _, plr in ipairs(targets) do
+		local r = getRoot(plr)
+		if r then K.updateTrack(plr, r, now) end
+	end
+
+	local free, knockList = {}, {}
+	for _, plr in ipairs(targets) do
+		local h, r = getHum(plr), getRoot(plr)
+		if knocked[plr] and deadStandPos(plr) then
+			table.insert(knockList, plr)
+		elseif h and r and h.Health > 0 and not (autoStomp and (knockState(plr, knockHp) or (plr.Character and plr.Character:GetAttribute("Dead") == true))) then
+			table.insert(free, plr)
+		end
+	end
+
+	if #knockList == 0 then stomping = false end
+	if #knockList > 0 and (stomping or #free == 0) then
+		stomping = true
+		local plr = knockList[1]
+		currentTarget = plr
+		if hum.PlatformStand then hum.PlatformStand = false end
+		root.CFrame = CFrame.new(deadStandPos(plr))
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		if not stompJob or stompJob.player ~= plr then
+			stompJob = { player = plr, t = os.clock(), started = false }
+		end
+		if not stompJob.started and os.clock() - stompJob.t >= STOMP_START_DELAY then
+			stompJob.started = true
+			local job = stompJob
+			task.spawn(function()
+				local landed, fired = stompPlayer(plr, knocked)
+				knocked[plr] = nil
+				handled[plr] = true
+				if landed or fired > 0 then holdTarget, holdSince = plr, os.clock() end
+				if stompJob == job then stompJob = nil end
+			end)
+		end
+		return
+	end
+
+	if holdTarget then
+		local pos = deadStandPos(holdTarget)
+		if handled[holdTarget] and pos and os.clock() - holdSince < HOLD_TIMEOUT and table.find(targets, holdTarget) then
+			currentTarget = holdTarget
+			if hum.PlatformStand then hum.PlatformStand = false end
+			root.CFrame = CFrame.new(pos)
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+			return
+		end
+		holdTarget = nil
+	end
+
+	if not hum.PlatformStand then hum.PlatformStand = true end
+	if #free == 0 then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		return
+	end
+
+	cycleTimer += dt
+	local idx = currentTarget and table.find(free, currentTarget)
+	if not idx then
+		currentTarget = free[1]
+		cycleTimer = 0
+	elseif cycleTimer >= TK.TargetCycle and #free > 1 then
+		currentTarget = free[idx % #free + 1]
+		cycleTimer = 0
+	end
+
+	local troot = getRoot(currentTarget)
+	if not troot then return end
+
+	local center, vel = K.predictedCenter(currentTarget, troot, now)
+
+	if TK.Mode == "Gun" then
+		-- straight above them, looking straight down. No camera is touched here -- only your (hidden) real root
+		-- and the aim data the Gun loop sends; the camera stays on the decoy exactly like it does in Knife mode.
+		local gheight = math.max(TK.GunHeight or 15, 3)
+		local gpos = center + Vector3.new(0, gheight, 0)
+		local flatVel = Vector3.new(vel.X, 0, vel.Z)
+		local upRef = flatVel.Magnitude > 0.1 and flatVel.Unit or Vector3.new(0, 0, 1)
+		root.CFrame = CFrame.lookAt(gpos, center, upRef)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		return
+	end
+
+	local faceDir
+	local flatVel = Vector3.new(vel.X, 0, vel.Z)
+	if flatVel.Magnitude > 3 then
+		faceDir = flatVel.Unit
+	else
+		local look = troot.CFrame.LookVector
+		look = Vector3.new(look.X, 0, look.Z)
+		faceDir = look.Magnitude > 0.01 and look.Unit or Vector3.new(0, 0, -1)
+	end
+	local right = Vector3.new(-faceDir.Z, 0, faceDir.X)
+
+	local radius, height = TK.OrbitRadius, TK.OrbitHeight
+	local pos
+	if TK.ChaosMode then
+		chaosFlip = not chaosFlip
+		local sign = chaosFlip and 1 or -1
+		local depth = radius * (0.6 + math.random() * 0.4)
+		local jitter = (math.random() * 2 - 1) * TK.ChaosSpread
+		pos = center + faceDir * sign * depth + right * jitter + Vector3.new(0, height, 0)
+	else
+		angle += TK.OrbitSpeed * dt
+		pos = center + Vector3.new(math.cos(angle) * radius, height, math.sin(angle) * radius)
+	end
+
+	if TK.HideBelowFloor then
+		K.refreshRay(now)
+		local g = K.groundY(center.X, troot.Position.Y, center.Z)
+		if g then
+			local sh = K.standH(currentTarget, troot)
+			local airborne = (troot.Position.Y - g) > sh + 1.5
+			local y = g + sh + height
+			if airborne then y -= TK.AirborneSink end
+			pos = Vector3.new(pos.X, y, pos.Z)
+		end
+	end
+
+	if LAY_DOWN_FACE_UP then
+		local flat = Vector3.new(center.X - pos.X, 0, center.Z - pos.Z)
+		flat = flat.Magnitude > 0.1 and flat.Unit or faceDir
+		root.CFrame = CFrame.lookAt(pos, pos + Vector3.yAxis, flat)
+	else
+		root.CFrame = CFrame.lookAt(pos, Vector3.new(center.X, pos.Y, center.Z))
+	end
+
+	if TK.TouchFling then
+		touchFlingSign = -touchFlingSign
+		local side = Vector3.new(math.random(-100, 100), 0, math.random(-100, 100))
+		side = side.Magnitude > 1 and side.Unit or Vector3.new(1, 0, 0)
+		root.AssemblyLinearVelocity = side * 10000 + Vector3.new(0, 10000 * touchFlingSign, 0)
+		root.AssemblyAngularVelocity = Vector3.new(
+			math.random(-9000, 9000), math.random(-9000, 9000), math.random(-9000, 9000))
+	else
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+end)
+
+connect(UIS_R.InputBegan, function(input)
+	if orbitActive and decoyHum and input.KeyCode == Enum.KeyCode.Space and not UIS_R:GetFocusedTextBox() then
+		decoyHum.Jump = true
+	end
+end)
+
+----------------------------------------------------------------
+-- CAMERA + DECOY MOVEMENT
+----------------------------------------------------------------
+local overriding = false
+pcall(function() RunService_R:UnbindFromRenderStep("CrimaxOrbitCamera") end)
+RunService_R:BindToRenderStep("CrimaxOrbitCamera", Enum.RenderPriority.Camera.Value - 1, function()
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	local desired
+	if TK.Enabled and TK.Spectate then
+		local sp = currentTarget or selectedPlayers()[1]
+		local thum = getHum(sp)
+		if thum then desired = thum end
+	end
+	if not desired and STOMP_CAMERA_ON_REAL and orbitActive and (stomping or holdTarget) then
+		local rc = LP.Character
+		local rh = rc and rc:FindFirstChildOfClass("Humanoid")
+		if rh then desired = rh end
+	end
+	if not desired and orbitActive and decoyHum then desired = decoyHum end
+
+	if desired then
+		overriding = true
+		if cam.CameraSubject ~= desired then cam.CameraSubject = desired end
+	elseif overriding then
+		overriding = false
+		local char = LP.Character
+		local h = char and char:FindFirstChildOfClass("Humanoid")
+		if h then cam.CameraSubject = h end
+	end
+
+	if orbitActive and decoyHum then
+		local mv = Vector3.zero
+		if desired == decoyHum then
+			mv = K.getMove()
+			if UIS_R:IsKeyDown(Enum.KeyCode.Space) and not UIS_R:GetFocusedTextBox() then decoyHum.Jump = true end
+		end
+		decoyHum:Move(mv, true)
+		K.updateAnim()
+	end
+end)
+
+----------------------------------------------------------------
+-- HIGHLIGHT + TRACER
+----------------------------------------------------------------
+local SHAPES = {
+	{ Name = "Body",     Size = Vector3.new(2, 5, 1), Offset = Vector3.new(0, -0.5, 0) },
+	{ Name = "LeftArm",  Size = Vector3.new(1, 2, 1), Offset = Vector3.new(-1.5, 0, 0) },
+	{ Name = "RightArm", Size = Vector3.new(1, 2, 1), Offset = Vector3.new(1.5, 0, 0) },
+}
+local shellFolder, shellParts, fade = nil, {}, 0
+local function destroyShell()
+	if shellFolder then shellFolder:Destroy() end
+	shellFolder = nil
+	table.clear(shellParts)
+end
+local function buildShell(character)
+	destroyShell()
+	local root = character:WaitForChild("HumanoidRootPart", 10)
+	if not root then return end
+	shellFolder = Instance.new("Folder")
+	shellFolder.Name = "CrimaxDecoyMarker"
+	for _, data in ipairs(SHAPES) do
+		local part = Instance.new("Part")
+		part.Name = data.Name
+		part.Size = data.Size + Vector3.new(0.05, 0.05, 0.05)
+		part.Material = Enum.Material.ForceField
+		part.Transparency = 1
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.Massless = true
+		part.CastShadow = false
+		part.CFrame = root.CFrame * CFrame.new(data.Offset)
+		local weld = Instance.new("Weld")
+		weld.Part0 = root
+		weld.Part1 = part
+		weld.C0 = CFrame.new(data.Offset)
+		weld.Parent = part
+		part.Parent = shellFolder
+		table.insert(shellParts, part)
+	end
+	shellFolder.Parent = character
+end
+
+local TracerGui = Instance.new("ScreenGui")
+TracerGui.Name = "CrimaxTracer"
+TracerGui.ResetOnSpawn = false
+TracerGui.IgnoreGuiInset = true
+TracerGui.DisplayOrder = 49
+TracerGui.Parent = PlayerGui
+local tLine = Instance.new("Frame")
+tLine.AnchorPoint = Vector2.new(0.5, 0.5)
+tLine.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+tLine.BackgroundTransparency = 0.2
+tLine.BorderSizePixel = 0
+tLine.Visible = false
+tLine.Parent = TracerGui
+local tDot = Instance.new("Frame")
+tDot.AnchorPoint = Vector2.new(0.5, 0.5)
+tDot.Size = UDim2.fromOffset(8, 8)
+tDot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+tDot.BorderSizePixel = 0
+tDot.Visible = false
+tDot.Parent = TracerGui
+Instance.new("UICorner", tDot).CornerRadius = UDim.new(1, 0)
+
+connect(RunService_R.RenderStepped, function(dt)
+	local wantShell = TK.Enabled and TK.HighlightSelf
+	local target = wantShell and 1 or 0
+	fade += (target - fade) * (1 - math.exp(-dt * 8))
+	if target == 0 and fade < 0.01 then
+		fade = 0
+		if shellFolder then destroyShell() end
+	elseif target == 1 and not shellFolder and LP.Character then
+		buildShell(LP.Character)
+	end
+	if shellFolder then
+		local transparency = 1 - (TK.HighlightOpacity / 100) * fade
+		for _, part in ipairs(shellParts) do part.Transparency = transparency end
+	end
+
+	local visible = false
+	if TK.Enabled and TK.TracerSelf then
+		local char = LP.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local cam = workspace.CurrentCamera
+		if root and cam then
+			local v = cam:WorldToViewportPoint(root.Position)
+			if v.Z > 0 then
+				local a = UIS_R:GetMouseLocation()
+				local b = Vector2.new(v.X, v.Y)
+				local d = b - a
+				tLine.Size = UDim2.fromOffset(d.Magnitude, 2)
+				tLine.Position = UDim2.fromOffset((a.X + b.X) / 2, (a.Y + b.Y) / 2)
+				tLine.Rotation = math.deg(math.atan2(d.Y, d.X))
+				tDot.Position = UDim2.fromOffset(b.X, b.Y)
+				visible = true
+			end
+		end
+	end
+	tLine.Visible = visible
+	tDot.Visible = visible
+end)
+
+connect(LP.CharacterAdded, function()
+	if orbitActive then stopOrbit(false) end
+	destroyShell()
+	knifeTimer, equipTimer = 0, 0
+end)
+
+----------------------------------------------------------------
+-- CLEANUP
+----------------------------------------------------------------
+_G.CrimaxCleanup = function()
+	alive = false
+	if keyHeld then pcall(releaseKeyE) end
+	pcall(stopOrbit, true)
+	pcall(function() RunService_R:UnbindFromRenderStep("CrimaxOrbitCamera") end)
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	table.clear(conns)
+	destroyShell()
+	for _, inst in ipairs({ StatusGui, TracerGui }) do
+		pcall(function() inst:Destroy() end)
+	end
+	local d = workspace:FindFirstChild("CrimaxDecoy")
+	if d then d:Destroy() end
+	pcall(function() Library:Unload() end)
+end
+
+if SaveManager then
+	build("SaveManager", function()
+		pcall(function() SaveManager:LoadAutoloadConfig() end)
+	end)
+end
+
+-- Apply after autoload too, refreshing already-created registered UI elements.
+pcall(applyRedTheme)
+
+notify("Crimax loaded")
