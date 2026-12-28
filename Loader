@@ -75,6 +75,18 @@ local function __loadLinoria()
 	-- Upstream uses a fixed 509px column height, even for smaller windows.
 	-- Make both columns fit the tab container and retain their scrolling.
 	libSource = libSource:gsub("UDim2%.new%(0%.5, %-12 %+ 2, 0, 507 %+ 2%)", "UDim2.new(0.5, -12, 1, -14)")
+	-- Linoria's slider assumes a fixed 232px track. Crimax uses a wider window,
+	-- so measure the real slider width and keep the fill/drag range in sync.
+	libSource = libSource:gsub(
+		"local X = math%.ceil%(Library:MapValue%(Slider%.Value, Slider%.Min, Slider%.Max, 0, Slider%.MaxSize%)%);",
+		"Slider.MaxSize = math.max(1, SliderInner.AbsoluteSize.X);\n            local X = math.ceil(Library:MapValue(Slider.Value, Slider.Min, Slider.Max, 0, Slider.MaxSize));",
+		1
+	)
+	libSource = libSource:gsub(
+		"Slider:Display%(%);\n        Groupbox:AddBlank%(Info%.BlankSize or 6%);",
+		"Slider:Display();\n        SliderInner:GetPropertyChangedSignal('AbsoluteSize'):Connect(function() Slider:Display() end);\n        Groupbox:AddBlank(Info.BlankSize or 6);",
+		1
+	)
 	Library = loadstring(libSource)()
 	if srcs.ThemeManager then ThemeManager = loadstring(srcs.ThemeManager)() end
 	if srcs.SaveManager then SaveManager = loadstring(srcs.SaveManager)() end
@@ -114,8 +126,192 @@ local Window = Library:CreateWindow({
 	Size = UDim2.fromOffset(720, 500),
 })
 
+-- Title: "Crimax | Da Hills", with only "Crimax" fading red <-> white
+for _, label in ipairs(Window.Holder and Window.Holder:GetDescendants() or {}) do
+	if label:IsA("TextLabel") and label.Text == "Crimax" then
+		local red, white = Color3.fromRGB(255, 40, 40), Color3.new(1, 1, 1)
+		label.RichText = true
+		connect(game:GetService("RunService").RenderStepped, function()
+			local c = red:Lerp(white, (math.sin(os.clock() * 2.5) + 1) / 2)
+			label.TextColor3 = white
+			label.Text = string.format('<font color="#%02X%02X%02X">Crimax</font> | Da Hills',
+				math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+		end)
+		break
+	end
+end
+
+----------------------------------------------------------------
+-- CRIMAX LOGO OVERLAY (AUREUS-STYLE, UI ONLY)
+-- The logo covers the whole menu only while the menu is being dragged.
+----------------------------------------------------------------
+local TweenService_R = game:GetService("TweenService")
+local LOGO_URL = "https://raw.githubusercontent.com/AXAXAXAXAXA123/Crimax-Ragebot/main/Crimax%20logo.png"
+local LOGO_DIR, LOGO_FILE = "Crimax", "Crimax/Logo.png"
+local function ensureCrimaxLogo()
+	if not (writefile and isfile and readfile and (getcustomasset or getsynasset)) then
+		return nil, "executor file/asset functions unavailable"
+	end
+	pcall(function() if makefolder and isfolder and not isfolder(LOGO_DIR) then makefolder(LOGO_DIR) end end)
+	local valid = false
+	pcall(function()
+		if isfile(LOGO_FILE) then
+			local bytes = readfile(LOGO_FILE)
+			valid = type(bytes) == "string" and #bytes > 1000 and bytes:sub(1, 4) == "\137PNG"
+		end
+	end)
+	if not valid then
+		local ok, bytes = pcall(function() return game:HttpGet(LOGO_URL) end)
+		if not ok or type(bytes) ~= "string" or #bytes < 1000 or bytes:sub(1, 4) ~= "\137PNG" then
+			return nil, "logo download failed or returned invalid PNG data"
+		end
+		local wrote = pcall(writefile, LOGO_FILE, bytes)
+		if not wrote then return nil, "could not save logo file" end
+	end
+	local loader = getcustomasset or getsynasset
+	local ok, asset = pcall(loader, LOGO_FILE)
+	if ok and asset then return asset end
+	return nil, "custom asset loading failed"
+end
+
+local logoHolder = Window.Holder
+if logoHolder then
+	local Logo = { enabled = true, asset = nil, instances = {} }
+	Window.CrimaxLogo = Logo
+	local FADE_IN = TweenInfo.new(0.16, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
+	local FADE_OUT = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local SCALE_IN = TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local function tween(obj, info, props)
+		TweenService_R:Create(obj, info, props):Play()
+	end
+
+	local overlay = Instance.new("Frame")
+	overlay.Name = "CrimaxDragLogoOverlay"
+	overlay.BackgroundColor3 = Color3.fromRGB(58, 9, 20)
+	overlay.BackgroundTransparency = 1
+	overlay.BorderSizePixel = 0
+	overlay.Size = UDim2.fromScale(1, 1)
+	overlay.Position = UDim2.fromScale(0, 0)
+	overlay.Visible = false
+	overlay.Active = false
+	overlay.ZIndex = 300
+	overlay.Parent = logoHolder
+
+	local gradient = Instance.new("UIGradient")
+	gradient.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(132, 18, 42)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(76, 12, 27)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(166, 25, 52)),
+	})
+	gradient.Rotation = 125
+	gradient.Parent = overlay
+
+	local image = Instance.new("ImageLabel")
+	image.Name = "CrimaxLogo"
+	image.BackgroundTransparency = 1
+	image.ImageTransparency = 1
+	image.AnchorPoint = Vector2.new(0.5, 0.5)
+	image.Position = UDim2.fromScale(0.5, 0.48)
+	image.Size = UDim2.fromScale(0.55, 0.55)
+	image.ScaleType = Enum.ScaleType.Fit
+	image.ZIndex = 301
+	image.Parent = overlay
+
+	local imageScale = Instance.new("UIScale")
+	imageScale.Scale = 0.94
+	imageScale.Parent = image
+
+	local shown, lastMove, outTween = false, 0, nil
+	local driftA = TweenService_R:Create(gradient,
+		TweenInfo.new(4.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+		{ Offset = Vector2.new(0.35, 0) })
+	local driftB = TweenService_R:Create(gradient,
+		TweenInfo.new(7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+		{ Rotation = 165 })
+	local function stopDrift()
+		driftA:Cancel()
+		driftB:Cancel()
+	end
+	local function startDrift()
+		gradient.Offset = Vector2.new(-0.35, 0)
+		gradient.Rotation = 125
+		driftA:Play()
+		driftB:Play()
+	end
+	local function fadeOut()
+		if not shown then return end
+		shown = false
+		tween(image, FADE_OUT, { ImageTransparency = 1 })
+		tween(imageScale, FADE_OUT, { Scale = 0.94 })
+		local t = TweenService_R:Create(overlay, FADE_OUT, { BackgroundTransparency = 1 })
+		outTween = t
+		t.Completed:Connect(function()
+			if outTween == t and not shown then
+				overlay.Visible = false
+				stopDrift()
+			end
+		end)
+		t:Play()
+	end
+	local function fadeIn()
+		shown = true
+		if outTween then outTween:Cancel(); outTween = nil end
+		overlay.Visible = true
+		startDrift()
+		tween(overlay, FADE_IN, { BackgroundTransparency = 0 })
+		tween(image, FADE_IN, { ImageTransparency = 0 })
+		tween(imageScale, SCALE_IN, { Scale = 1 })
+		task.spawn(function()
+			while alive and shown do
+				task.wait(0.05)
+				if os.clock() - lastMove > 0.15
+					and not UIS_R:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+					break
+				end
+			end
+			if alive and shown then fadeOut() end
+		end)
+	end
+	local function ping()
+		if not (Logo.enabled and Logo.asset) then return end
+		lastMove = os.clock()
+		if not shown then fadeIn() end
+	end
+
+	connect(logoHolder:GetPropertyChangedSignal("Position"), ping)
+	connect(logoHolder:GetPropertyChangedSignal("Visible"), function()
+		if not logoHolder.Visible then
+			shown = false
+			if outTween then outTween:Cancel(); outTween = nil end
+			overlay.Visible = false
+			stopDrift()
+		else
+			overlay.Visible = false
+			overlay.BackgroundTransparency = 1
+			image.ImageTransparency = 1
+			imageScale.Scale = 0.94
+			task.delay(0.35, function()
+				if logoHolder.Parent and logoHolder.Visible and not shown then
+					overlay.Visible = false
+				end
+			end)
+		end
+	end)
+
+	task.spawn(function()
+		local asset, err = ensureCrimaxLogo()
+		if not asset then
+			warn("[Crimax] logo overlay: " .. tostring(err))
+			return
+		end
+		Logo.asset = asset
+		image.Image = asset
+		pcall(function() game:GetService("ContentProvider"):PreloadAsync({ image }) end)
+	end)
+end
 
 local RagebotTab  = Window:AddTab("Ragebot")
+local VisualsTab  = Window:AddTab("Visuals")
 local MiscTab     = Window:AddTab("Misc")
 local ShopTab     = Window:AddTab("Shop")
 local SettingsTab = Window:AddTab("Settings")
@@ -145,12 +341,283 @@ local function dependsOn(groupbox, deps, builder)
 	local list = {}
 	for _, d in ipairs(deps) do
 		if type(d) == "table" then
-			list[#list + 1] = { Toggles[d[1]], d[2] }
+			local dep = type(d[1]) == "table" and d[1] or Toggles[d[1]]
+			list[#list + 1] = { dep, d[2] }
 		else
 			list[#list + 1] = { Toggles[d], true }
 		end
 	end
 	box:SetupDependencies(list)
+end
+
+-- Linoria dependency boxes only understand toggles. A gate is a stand-in "toggle" driven from code, so a
+-- dropdown value (or "any of these toggles") can show and hide settings too.
+local function makeGate(value)
+	return { Type = "Toggle", Value = value }
+end
+local function setGate(gate, value)
+	gate.Value = value
+	if Library.UpdateDependencyBoxes then Library:UpdateDependencyBoxes() end
+end
+
+----------------------------------------------------------------
+-- HIT EFFECTS (sound / marker / overlay / chams)
+----------------------------------------------------------------
+local FX = {
+	Sound = false, SoundName = "hitmarker", Volume = 1,
+	Marker = false, MarkerColor = Color3.new(1, 1, 1),
+	Overlay = false, OverlayColor = Color3.fromRGB(255, 60, 60),
+	Chams = false, ChamColor = Color3.fromRGB(255, 60, 60),
+	Life = 0.6,
+	MarkerStyle = "Cross", MarkerLength = 10, MarkerGap = 4, MarkerThickness = 2,
+	Damage = false, DamageColor = Color3.new(1, 1, 1),
+	Sparks = false, SparkColor = Color3.fromRGB(120, 200, 255),
+	Tracer = false, TracerColor = Color3.fromRGB(255, 60, 60), TracerStyle = "Lightning",
+	visualGate = makeGate(false),
+	chamList = {},
+}
+do
+	local SoundService = game:GetService("SoundService")
+	local Debris = game:GetService("Debris")
+
+	local sounds = {}
+	for name, id in pairs({
+		neverlose = 6607204501, steve = 4965083997, minecraft = 4018616850, ice = 268934012,
+		gamesense = 4817809188, rust = 5043539486, windows = 9066167010, hitmarker = 1129547534,
+		tf2 = 8255306220, csgo = 5764885315, explosion = 90854697257230, sparkle = 132463144859699,
+		pop = 18803667669, impact = 6759025689, hover = 6333717580, click = 1347140027,
+		["bow hit"] = 1053296915, damage = 8587183599,
+	}) do
+		sounds[name] = { id = "rbxassetid://" .. tostring(id) }
+	end
+
+	-- Local .ogg / .mp3 / .wav files, same folders Aureus reads plus Crimax's own.
+	pcall(function()
+		if makefolder and isfolder then
+			if not isfolder("Crimax") then makefolder("Crimax") end
+			if not isfolder("Crimax/sounds") then makefolder("Crimax/sounds") end
+		end
+	end)
+	if listfiles and isfolder then
+		for _, dir in ipairs({ "Crimax/sounds", "Aureus/sounds", "juju recode/assets" }) do
+			local ok, files = pcall(function() if isfolder(dir) then return listfiles(dir) end end)
+			if ok and files then
+				for _, path in ipairs(files) do
+					local ext = path:lower():match("%.(%w+)$")
+					if ext == "ogg" or ext == "mp3" or ext == "wav" then
+						local name = ((path:match("([^/\\]+)$") or path):gsub("%.%w+$", ""))
+						if not sounds[name] then sounds[name] = { path = path } end
+					end
+				end
+			end
+		end
+	end
+
+	FX.SoundNames = {}
+	for name in pairs(sounds) do table.insert(FX.SoundNames, name) end
+	table.sort(FX.SoundNames)
+
+	function FX.playSound()
+		local entry = sounds[FX.SoundName]
+		if not entry then return end
+		if not entry.id then
+			local loader = getcustomasset or getsynasset
+			if not loader then return end
+			local ok, asset = pcall(loader, entry.path)
+			if not (ok and asset) then return end
+			entry.id = asset
+		end
+		local snd = Instance.new("Sound")
+		snd.SoundId = entry.id
+		snd.Volume = FX.Volume
+		snd.Parent = SoundService
+		snd:Play()
+		Debris:AddItem(snd, 5)
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "CrimaxHitFX"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 48
+	gui.Parent = PlayerGui
+	FX.gui = gui
+
+	local TweenService = game:GetService("TweenService")
+	local function fadeOut(obj, props)
+		TweenService:Create(obj, TweenInfo.new(FX.Life), props):Play()
+		task.delay(FX.Life, function() obj:Destroy() end)
+	end
+
+	local RunService = game:GetService("RunService")
+	local BODY = { "Head", "UpperTorso", "LowerTorso", "Torso", "LeftUpperArm", "RightUpperArm",
+		"LeftUpperLeg", "RightUpperLeg", "Left Arm", "Right Arm", "Left Leg", "Right Leg" }
+
+	-- Lands on a random spot on a random body part of the target, and sticks to it while it fades.
+	local function marker(character)
+		local parts = {}
+		for _, name in ipairs(BODY) do
+			local p = character:FindFirstChild(name)
+			if p and p:IsA("BasePart") then table.insert(parts, p) end
+		end
+		if #parts == 0 then return end
+		local part = parts[math.random(#parts)]
+		local offset = Vector3.new(
+			(math.random() - 0.5) * part.Size.X,
+			(math.random() - 0.5) * part.Size.Y,
+			(math.random() - 0.5) * part.Size.Z)
+
+		local holder = Instance.new("Frame")
+		holder.BackgroundTransparency = 1
+		holder.Size = UDim2.fromOffset(0, 0)
+		holder.Visible = false
+		holder.Parent = gui
+		for i = 0, 3 do
+			local angle = i * 90 + (FX.MarkerStyle == "Cross" and 45 or 0)
+			local reach = FX.MarkerGap + FX.MarkerLength / 2
+			local line = Instance.new("Frame")
+			line.AnchorPoint = Vector2.new(0.5, 0.5)
+			line.Position = UDim2.fromOffset(math.cos(math.rad(angle)) * reach, math.sin(math.rad(angle)) * reach)
+			line.Size = UDim2.fromOffset(FX.MarkerLength, FX.MarkerThickness)
+			line.Rotation = angle
+			line.BorderSizePixel = 0
+			line.BackgroundColor3 = FX.MarkerColor
+			line.Parent = holder
+			TweenService:Create(line, TweenInfo.new(FX.Life), { BackgroundTransparency = 1 }):Play()
+		end
+
+		local function place()
+			local cam = workspace.CurrentCamera
+			if not (cam and part.Parent) then holder.Visible = false return end
+			local v, onScreen = cam:WorldToViewportPoint(part.CFrame:PointToWorldSpace(offset))
+			holder.Visible = onScreen
+			holder.Position = UDim2.fromOffset(v.X, v.Y)
+		end
+		place()
+		local follow = RunService.RenderStepped:Connect(place)
+		task.delay(FX.Life, function()
+			follow:Disconnect()
+			holder:Destroy()
+		end)
+	end
+
+	local function overlay()
+		local frame = Instance.new("Frame")
+		frame.Size = UDim2.fromScale(1, 1)
+		frame.BackgroundColor3 = FX.OverlayColor
+		frame.BackgroundTransparency = 0.65
+		frame.BorderSizePixel = 0
+		frame.Parent = gui
+		fadeOut(frame, { BackgroundTransparency = 1 })
+	end
+
+	local function chams(character)
+		local old = FX.chamList[character]
+		if old then old:Destroy() end
+		local hl = Instance.new("Highlight")
+		hl.FillColor, hl.OutlineColor = FX.ChamColor, FX.ChamColor
+		hl.FillTransparency = 0.3
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.Parent = character
+		FX.chamList[character] = hl
+		hl.Destroying:Connect(function()
+			if FX.chamList[character] == hl then FX.chamList[character] = nil end
+		end)
+		fadeOut(hl, { FillTransparency = 1, OutlineTransparency = 1 })
+	end
+
+	local folder = Instance.new("Folder")
+	folder.Name = "CrimaxHitWorld"
+	folder.Parent = workspace
+	FX.folder = folder
+
+	local function segment(a, b, color, width)
+		local length = (b - a).Magnitude
+		if length < 0.05 then return end
+		local part = Instance.new("Part")
+		part.Anchored = true
+		part.CanCollide, part.CanQuery, part.CanTouch, part.CastShadow = false, false, false, false
+		part.Material = Enum.Material.Neon
+		part.Color = color
+		part.Size = Vector3.new(width, width, length)
+		part.CFrame = CFrame.lookAt((a + b) / 2, b)
+		part.Parent = folder
+		fadeOut(part, { Transparency = 1 })
+	end
+
+	local function jitter(amount)
+		return Vector3.new(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5) * amount * 2
+	end
+
+	-- straight, random (lightning) or alternating (zigzag) path between two points
+	local function path(a, b, style, color, width, spread)
+		if style == "Beam" then segment(a, b, color, width) return end
+		local steps = math.clamp(math.floor((b - a).Magnitude / 2), 3, 24)
+		local side = (b - a):Cross(Vector3.yAxis)
+		side = side.Magnitude > 0.01 and side.Unit or Vector3.xAxis
+		local last = a
+		for i = 1, steps do
+			local point = a:Lerp(b, i / steps)
+			if i < steps then
+				point += style == "Zigzag" and side * (i % 2 == 0 and spread or -spread) or jitter(spread)
+			end
+			segment(last, point, color, width)
+			last = point
+		end
+	end
+
+	local function sparks(position)
+		for _ = 1, 6 do
+			local tip = position + jitter(4)
+			path(position + jitter(0.6), tip, "Lightning", FX.SparkColor, 0.08, 0.5)
+		end
+	end
+
+	local function tracer(position)
+		local cam = workspace.CurrentCamera
+		if not cam then return end
+		path(cam.Focus.Position, position, FX.TracerStyle, FX.TracerColor, 0.12, 0.8)
+	end
+
+	local function damageNumber(part, amount)
+		local board = Instance.new("BillboardGui")
+		board.Adornee = part
+		board.AlwaysOnTop = true
+		board.Size = UDim2.fromOffset(90, 30)
+		board.StudsOffset = Vector3.new(math.random() * 3 - 1.5, math.random() * 1.5, 0)
+		board.Parent = gui
+		local label = Instance.new("TextLabel")
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.fromScale(1, 1)
+		label.Font = Enum.Font.GothamBlack
+		label.TextSize = 24
+		label.TextColor3 = FX.DamageColor
+		label.TextStrokeTransparency = 0.2
+		label.Text = tostring(math.max(math.floor(amount + 0.5), 1))
+		label.Parent = board
+		TweenService:Create(label, TweenInfo.new(FX.Life), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+		TweenService:Create(board, TweenInfo.new(FX.Life), { StudsOffset = board.StudsOffset + Vector3.new(0, 2.5, 0) }):Play()
+		task.delay(FX.Life, function() board:Destroy() end)
+	end
+
+	function FX.hit(character, amount)
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if root then
+			if FX.Sparks then sparks(root.Position) end
+			if FX.Tracer then tracer(root.Position) end
+			if FX.Damage then damageNumber(root, amount) end
+		end
+		if FX.Sound then FX.playSound() end
+		if FX.Marker and character then marker(character) end
+		if FX.Overlay then overlay() end
+		if FX.Chams and character then chams(character) end
+	end
+
+	function FX.destroy()
+		for _, hl in pairs(FX.chamList) do hl:Destroy() end
+		gui:Destroy()
+		folder:Destroy()
+	end
 end
 
 ----------------------------------------------------------------
@@ -170,7 +637,7 @@ local TK = {
 	ClickInterval = 0.1,
 	KnockedHP = 10,
 	StompPresses = 3,
-	StompMethod = "Auto",
+	StompMethod = "Remote",
 	ChaosMode = true,
 	HideBelowFloor = true,
 	AirborneSink = 1.5,
@@ -286,12 +753,15 @@ end)
 -- UI
 ----------------------------------------------------------------
 build("Ragebot", function()
-	-- LEFT: target + combat
+	local knifeMode = makeGate(TK.Mode == "Knife")
+	local gunMode = makeGate(TK.Mode == "Gun")
+
+	----------------------------------------------------------------
+	-- LEFT: who -> with what -> finishing
+	----------------------------------------------------------------
 	local main = RagebotTab:AddLeftGroupbox("Target")
 	addKey(main:AddToggle("tk_enabled", { Text = "Enabled", Default = false,
 		Callback = function(v) TK.Enabled = v end }), "tk_key", "None")
-	main:AddDropdown("tk_mode", { Text = "Mode", Values = { "Knife", "Gun" }, Default = 1,
-		Callback = function(v) TK.Mode = v end })
 
 	local playerBox = main:AddDropdown("tk_targets", { Text = "Targets", Values = {}, Multi = true, AllowNull = true,
 		Callback = function(set)
@@ -312,77 +782,139 @@ build("Ragebot", function()
 	connect(Players_R.PlayerAdded, function() task.wait(0.2); refreshTargetNames() end)
 	connect(Players_R.PlayerRemoving, function() task.defer(refreshTargetNames) end)
 
+	main:AddSlider("tk_targetcycle", { Text = "Target cycle", Default = 1, Min = 0.1, Max = 5, Rounding = 1, Suffix = "s",
+		Callback = function(v) TK.TargetCycle = v end })
+	main:AddSlider("tk_prediction", { Text = "Prediction", Default = 100, Min = 0, Max = 1000, Rounding = 0, Suffix = "%",
+		Callback = function(v) TK.Prediction = v end })
 	main:AddToggle("tk_spectate", { Text = "Spectate target", Default = false, Callback = function(v) TK.Spectate = v end })
-	main:AddToggle("tk_tracer", { Text = "Tracer self", Default = false, Callback = function(v) TK.TracerSelf = v end })
-	main:AddToggle("tk_highlight", { Text = "Highlight self", Default = true, Callback = function(v) TK.HighlightSelf = v end })
-	dependsOn(main, { "tk_highlight" }, function(b)
+
+	local weapon = RagebotTab:AddLeftGroupbox("Weapon")
+	weapon:AddDropdown("tk_mode", { Text = "Mode", Values = { "Knife", "Gun" }, Default = 1,
+		Callback = function(v)
+			TK.Mode = v
+			knifeMode.Value = v == "Knife"
+			setGate(gunMode, v == "Gun")
+		end })
+	dependsOn(weapon, { { knifeMode, true } }, function(k)
+		k:AddToggle("tk_autoclick", { Text = "Auto click", Default = true, Callback = function(v) TK.AutoClick = v end })
+		dependsOn(k, { "tk_autoclick" }, function(b)
+			b:AddSlider("tk_clickspeed", { Text = "Click delay", Default = 100, Min = 20, Max = 500, Rounding = 0, Suffix = "ms",
+				Callback = function(v) TK.ClickInterval = v / 1000 end })
+		end)
+	end)
+	dependsOn(weapon, { { gunMode, true } }, function(g)
+		g:AddDropdown("tk_gunselect", { Text = "Gun", Values = GUN_NAMES, Default = 1,
+			Callback = function(v) TK.Gun = v end })
+	end)
+
+	local stomp = RagebotTab:AddLeftGroupbox("Stomp")
+	stomp:AddToggle("tk_autostomp", { Text = "Auto stomp", Default = true, Callback = function(v) TK.AutoStomp = v end })
+	dependsOn(stomp, { "tk_autostomp" }, function(b)
+		b:AddSlider("tk_knockedhp", { Text = "Knocked below HP", Default = 10, Min = 1, Max = 30, Rounding = 0,
+			Callback = function(v) TK.KnockedHP = v end })
+		b:AddSlider("tk_stomppresses", { Text = "Presses", Default = 3, Min = 1, Max = 10, Rounding = 0,
+			Callback = function(v) TK.StompPresses = v end })
+	end)
+
+	----------------------------------------------------------------
+	-- RIGHT: movement -> self visuals -> hit effects
+	----------------------------------------------------------------
+	local move = RagebotTab:AddRightGroupbox("Movement")
+	dependsOn(move, { { gunMode, true } }, function(g)
+		g:AddSlider("tk_gunheight", { Text = "Height above target", Default = 15, Min = 5, Max = 60, Rounding = 0,
+			Callback = function(v) TK.GunHeight = v end })
+	end)
+	dependsOn(move, { { knifeMode, true } }, function(k)
+		k:AddSlider("tk_orbitradius", { Text = "Radius", Default = 8, Min = 2, Max = 40, Rounding = 0,
+			Callback = function(v) TK.OrbitRadius = v end })
+		k:AddSlider("tk_orbitheight", { Text = "Height", Default = -3, Min = -5, Max = 20, Rounding = 1,
+			Callback = function(v) TK.OrbitHeight = v end })
+		k:AddToggle("tk_chaos", { Text = "Chaos mode", Default = true, Callback = function(v) TK.ChaosMode = v end })
+		dependsOn(k, { "tk_chaos" }, function(b)
+			b:AddSlider("tk_chaosspread", { Text = "Chaos spread", Default = 1.5, Min = 0, Max = 20, Rounding = 1,
+				Callback = function(v) TK.ChaosSpread = v end })
+		end)
+		dependsOn(k, { { "tk_chaos", false } }, function(b)
+			b:AddSlider("tk_orbitspeed", { Text = "Orbit speed", Default = 100, Min = 0, Max = 100, Rounding = 0,
+				Callback = function(v) TK.OrbitSpeed = v end })
+		end)
+		k:AddToggle("tk_hideunderground", { Text = "Hide underground", Default = true, Callback = function(v) TK.HideBelowFloor = v end })
+		dependsOn(k, { "tk_hideunderground" }, function(b)
+			b:AddSlider("tk_airbornesink", { Text = "Airborne sink", Default = 1.5, Min = 0, Max = 6, Rounding = 1,
+				Callback = function(v) TK.AirborneSink = v end })
+		end)
+	end)
+
+	move:AddToggle("tk_touchfling", { Text = "Touch fling", Default = false, Callback = function(v) TK.TouchFling = v end })
+
+	local selfBox = RagebotTab:AddRightGroupbox("Self Visuals")
+	selfBox:AddToggle("tk_tracer", { Text = "Tracer self", Default = false, Callback = function(v) TK.TracerSelf = v end })
+	selfBox:AddToggle("tk_highlight", { Text = "Highlight self", Default = true, Callback = function(v) TK.HighlightSelf = v end })
+	dependsOn(selfBox, { "tk_highlight" }, function(b)
 		b:AddSlider("tk_highlightop", { Text = "Opacity", Default = 100, Min = 0, Max = 100, Rounding = 0, Suffix = "%",
 			Callback = function(v) TK.HighlightOpacity = v end })
 	end)
 
-	-- Knife / Gun as real subtabs -- the dropdown-driven dependency box this used to be didn't show/hide
-	-- (this LinoriaLib fetch doesn't resolve dependencies against a dropdown's Option value), so each mode
-	-- just gets its own tab instead. The "tk_mode" dropdown above is still what actually switches behaviour;
-	-- these tabs are only where its settings live.
-	local weaponTabs = RagebotTab:AddLeftTabbox()
-	local knifeTab = weaponTabs:AddTab("Knife")
-	local gunTab = weaponTabs:AddTab("Gun")
-
-	knifeTab:AddToggle("tk_autoclick", { Text = "Auto click (knife)", Default = true, Callback = function(v) TK.AutoClick = v end })
-	dependsOn(knifeTab, { "tk_autoclick" }, function(b)
-		b:AddSlider("tk_clickspeed", { Text = "Click delay", Default = 100, Min = 20, Max = 500, Rounding = 0, Suffix = "ms",
-			Callback = function(v) TK.ClickInterval = v / 1000 end })
+	selfBox:AddToggle("cx_enabled", { Text = "Crosshair", Default = false })
+	dependsOn(selfBox, { "cx_enabled" }, function(b)
+		b:AddLabel("Colour"):AddColorPicker("cx_color", { Default = Color3.fromRGB(255, 60, 60), Title = "Colour" })
+		b:AddSlider("cx_length", { Text = "Length", Default = 10, Min = 2, Max = 30, Rounding = 0 })
+		b:AddSlider("cx_gap", { Text = "Gap", Default = 5, Min = 0, Max = 20, Rounding = 0 })
+		b:AddSlider("cx_thickness", { Text = "Thickness", Default = 2, Min = 1, Max = 6, Rounding = 0 })
+		b:AddSlider("cx_spin", { Text = "Spin speed", Default = 0, Min = 0, Max = 5, Rounding = 1 })
+		b:AddToggle("cx_ontarget", { Text = "Position on target", Default = false })
 	end)
 
-	-- Gun: pick any gun (except RPG) straight from the game's own weapon list. Reload is automatic -- it fires
-	-- the real Reload remote and hides you with OP csync while it waits out the reload time.
-	gunTab:AddDropdown("tk_gunselect", { Text = "Gun", Values = GUN_NAMES, Default = 1,
-		Callback = function(v) TK.Gun = v end })
-	gunTab:AddSlider("tk_gunheight", { Text = "Height above target", Default = 15, Min = 5, Max = 60, Rounding = 0,
-		Callback = function(v) TK.GunHeight = v end })
+	local hits = RagebotTab:AddRightGroupbox("Hit Effects")
+	local function refreshVisualGate()
+		setGate(FX.visualGate, FX.Marker or FX.Overlay or FX.Chams or FX.Damage or FX.Sparks or FX.Tracer)
+	end
+	local function colourRow(box, id, key)
+		box:AddLabel("Colour"):AddColorPicker(id, { Default = FX[key], Title = "Colour",
+			Callback = function(c) FX[key] = c end })
+	end
 
-	local combat = RagebotTab:AddLeftGroupbox("Stomp")
-	combat:AddToggle("tk_autostomp", { Text = "Auto stomp", Default = true, Callback = function(v) TK.AutoStomp = v end })
-	dependsOn(combat, { "tk_autostomp" }, function(b)
-		b:AddSlider("tk_knockedhp", { Text = "Knocked below HP", Default = 10, Min = 1, Max = 30, Rounding = 0,
-			Callback = function(v) TK.KnockedHP = v end })
-		b:AddSlider("tk_stomppresses", { Text = "Stomp presses", Default = 3, Min = 1, Max = 10, Rounding = 0,
-			Callback = function(v) TK.StompPresses = v end })
-		b:AddDropdown("tk_stompmethod", { Text = "Stomp method", Values = { "Auto", "Prompt", "Remote", "Key" }, Default = 1,
-			Callback = function(v) TK.StompMethod = v end })
+	hits:AddToggle("fx_sound", { Text = "Hit sound", Default = false, Callback = function(v) FX.Sound = v end })
+	dependsOn(hits, { "fx_sound" }, function(b)
+		b:AddDropdown("fx_sound_name", { Text = "Sound", Values = FX.SoundNames,
+			Default = table.find(FX.SoundNames, "hitmarker") or 1,
+			Callback = function(v) FX.SoundName = v end })
+		b:AddSlider("fx_volume", { Text = "Volume", Default = 1, Min = 0.1, Max = 5, Rounding = 1,
+			Callback = function(v) FX.Volume = v end })
+		b:AddButton({ Text = "Test sound", Func = FX.playSound })
 	end)
 
-	-- RIGHT: movement
-	local orbit = RagebotTab:AddRightGroupbox("Orbit")
-	orbit:AddToggle("tk_chaos", { Text = "Chaos mode", Default = true, Callback = function(v) TK.ChaosMode = v end })
-	dependsOn(orbit, { "tk_chaos" }, function(b)
-		b:AddSlider("tk_chaosspread", { Text = "Chaos spread", Default = 1.5, Min = 0, Max = 20, Rounding = 1,
-			Callback = function(v) TK.ChaosSpread = v end })
-	end)
-	dependsOn(orbit, { { "tk_chaos", false } }, function(b)
-		b:AddSlider("tk_orbitspeed", { Text = "Orbit speed", Default = 100, Min = 0, Max = 100, Rounding = 0,
-			Callback = function(v) TK.OrbitSpeed = v end })
-	end)
-	orbit:AddSlider("tk_orbitradius", { Text = "Radius", Default = 8, Min = 2, Max = 40, Rounding = 0,
-		Callback = function(v) TK.OrbitRadius = v end })
-	orbit:AddSlider("tk_orbitheight", { Text = "Height", Default = -3, Min = -5, Max = 20, Rounding = 1,
-		Callback = function(v) TK.OrbitHeight = v end })
-	orbit:AddSlider("tk_targetcycle", { Text = "Target cycle", Default = 1, Min = 0.1, Max = 5, Rounding = 1, Suffix = "s",
-		Callback = function(v) TK.TargetCycle = v end })
-	orbit:AddSlider("tk_prediction", { Text = "Prediction", Default = 100, Min = 0, Max = 1000, Rounding = 0, Suffix = "%",
-		Callback = function(v) TK.Prediction = v end })
-	-- Ported from the "Touch Fling" GUI (DuplexScripts VIP): while orbiting, your real root (hidden from the camera
-	-- same as the rest of Knife orbit) gets a huge alternating velocity burst every frame instead of being zeroed.
-	-- It doesn't move YOU anywhere (the orbit CFrame write still wins next frame), but anything touching your
-	-- hitbox at that instant gets hit with the physics response from that burst, same as the original -- just
-	-- AssemblyLinearVelocity/AssemblyAngularVelocity instead of the deprecated .Velocity it used.
-	orbit:AddToggle("tk_touchfling", { Text = "Touch fling", Default = false, Callback = function(v) TK.TouchFling = v end })
-
-	local floor = RagebotTab:AddRightGroupbox("Floor")
-	floor:AddToggle("tk_hideunderground", { Text = "Hide underground", Default = true, Callback = function(v) TK.HideBelowFloor = v end })
-	dependsOn(floor, { "tk_hideunderground" }, function(b)
-		b:AddSlider("tk_airbornesink", { Text = "Airborne sink", Default = 1.5, Min = 0, Max = 6, Rounding = 1,
-			Callback = function(v) TK.AirborneSink = v end })
+	for _, e in ipairs({
+		{ "fx_marker", "Hitmarker", "Marker", "MarkerColor" },
+		{ "fx_overlay", "Hit overlay", "Overlay", "OverlayColor" },
+		{ "fx_chams", "Hit chams", "Chams", "ChamColor" },
+		{ "fx_damage", "Damage numbers", "Damage", "DamageColor" },
+		{ "fx_sparks", "Electric sparks", "Sparks", "SparkColor" },
+		{ "fx_tracer", "Hit tracer", "Tracer", "TracerColor" },
+	}) do
+		local id, text, flag, colourKey = e[1], e[2], e[3], e[4]
+		hits:AddToggle(id, { Text = text, Default = false, Callback = function(v)
+			FX[flag] = v
+			refreshVisualGate()
+		end })
+		dependsOn(hits, { id }, function(b)
+			colourRow(b, id .. "_color", colourKey)
+			if flag == "Marker" then
+				b:AddDropdown("fx_marker_style", { Text = "Style", Values = { "Cross", "Plus" }, Default = 1,
+					Callback = function(v) FX.MarkerStyle = v end })
+				for _, o in ipairs({ { "Length", 4, 30, 10 }, { "Gap", 0, 20, 4 }, { "Thickness", 1, 6, 2 } }) do
+					b:AddSlider("fx_marker_" .. o[1]:lower(), { Text = o[1], Default = o[4], Min = o[2], Max = o[3], Rounding = 0,
+						Callback = function(v) FX["Marker" .. o[1]] = v end })
+				end
+			elseif flag == "Tracer" then
+				b:AddDropdown("fx_tracer_style", { Text = "Style", Values = { "Beam", "Lightning", "Zigzag" }, Default = 2,
+					Callback = function(v) FX.TracerStyle = v end })
+			end
+		end)
+	end
+	dependsOn(hits, { { FX.visualGate, true } }, function(b)
+		b:AddSlider("fx_life", { Text = "Effect lifetime", Default = 0.6, Min = 0.2, Max = 2, Rounding = 1, Suffix = "s",
+			Callback = function(v) FX.Life = v end })
 	end)
 end)
 
@@ -409,6 +941,226 @@ local function playerDropdown(box, id, text, callback)
 	return dd
 end
 
+----------------------------------------------------------------
+-- VISUALS: player ESP. One render loop, objects made once per player, properties written only when they change.
+----------------------------------------------------------------
+build("Visuals", function()
+	local box = VisualsTab:AddLeftGroupbox("Player ESP")
+	local look = VisualsTab:AddRightGroupbox("ESP Settings")
+
+	local function colour(groupbox, id, default)
+		groupbox:AddLabel("Colour"):AddColorPicker(id, { Default = default, Title = "Colour" })
+	end
+	local function option(id, text, default, more)
+		box:AddToggle(id, { Text = text, Default = false })
+		dependsOn(box, { id }, function(b)
+			colour(b, id .. "_color", default)
+			if more then more(b) end
+		end)
+	end
+
+	box:AddToggle("esp_on", { Text = "Enabled", Default = false }):AddKeyPicker("esp_key",
+		{ Default = "None", Mode = "Toggle", SyncToggleState = true, Text = "ESP" })
+	local white, red = Color3.new(1, 1, 1), Color3.fromRGB(255, 50, 50)
+	option("esp_box", "Boxes", red, function(b)
+		b:AddDropdown("esp_boxtype", { Text = "Box type", Values = { "Corner", "Full" }, Default = 1 })
+	end)
+	option("esp_name", "Names", white)
+	option("esp_dist", "Distance", white)
+	option("esp_tool", "Weapon", white)
+	box:AddToggle("esp_health", { Text = "Health bar", Default = false })
+	option("esp_tracer", "Tracers", red, function(b)
+		b:AddDropdown("esp_origin", { Text = "From", Values = { "Bottom", "Center", "Mouse", "Top" }, Default = 1 })
+	end)
+	option("esp_chams", "Chams", red, function(b)
+		b:AddSlider("esp_fill", { Text = "Fill transparency", Default = 0.6, Min = 0, Max = 1, Rounding = 2 })
+	end)
+
+	look:AddSlider("esp_maxdist", { Text = "Max distance", Default = 2000, Min = 100, Max = 10000, Rounding = 0 })
+	look:AddSlider("esp_textsize", { Text = "Text size", Default = 13, Min = 10, Max = 22, Rounding = 0 })
+	look:AddToggle("esp_targetonly", { Text = "Ragebot targets only", Default = false })
+
+	local hasDrawing = type(Drawing) ~= "nil"
+	local entries, written = {}, setmetatable({}, { __mode = "k" })
+	local function set(object, key, value)
+		local cache = written[object]
+		if not cache then cache = {}; written[object] = cache end
+		if cache[key] ~= value then
+			cache[key] = value
+			object[key] = value
+		end
+	end
+	local function draw(kind, props)
+		local object = Drawing.new(kind)
+		for k, v in pairs(props) do set(object, k, v) end
+		return object
+	end
+
+	local function create(plr)
+		local e = { all = {}, lines = {} }
+		local function add(object) table.insert(e.all, object) return object end
+		if hasDrawing then
+			for i = 1, 8 do e.lines[i] = add(draw("Line", { Thickness = 1, ZIndex = 2 })) end
+			e.name = add(draw("Text", { Center = true, Outline = true, Font = 2, ZIndex = 3 }))
+			e.dist = add(draw("Text", { Center = true, Outline = true, Font = 2, ZIndex = 3 }))
+			e.tool = add(draw("Text", { Center = true, Outline = true, Font = 2, ZIndex = 3 }))
+			e.hpBack = add(draw("Square", { Filled = true, Color = Color3.new(0, 0, 0), ZIndex = 1 }))
+			e.hpFill = add(draw("Square", { Filled = true, ZIndex = 2 }))
+			e.tracer = add(draw("Line", { Thickness = 1, ZIndex = 1 }))
+		end
+		entries[plr] = e
+		return e
+	end
+	local function hide(e)
+		for _, object in ipairs(e.all) do set(object, "Visible", false) end
+		if e.chams then e.chams.Enabled = false end
+	end
+	local function remove(plr)
+		local e = entries[plr]
+		if not e then return end
+		for _, object in ipairs(e.all) do pcall(function() object:Remove() end) end
+		if e.chams then e.chams:Destroy() end
+		entries[plr] = nil
+	end
+
+	local function line(object, a, b, colourValue)
+		set(object, "From", a)
+		set(object, "To", b)
+		set(object, "Color", colourValue)
+		set(object, "Visible", true)
+	end
+	local function text(object, shown, value, position, colourValue, size)
+		set(object, "Visible", shown)
+		if not shown then return end
+		set(object, "Text", value)
+		set(object, "Position", position)
+		set(object, "Color", colourValue)
+		set(object, "Size", size)
+	end
+
+	local function on(id) local t = Toggles[id] return t and t.Value end
+	local function val(id) return Options[id].Value end
+
+	local function update(plr, cam, myPos)
+		local e = entries[plr] or create(plr)
+		local character = plr.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local hum = character and character:FindFirstChildOfClass("Humanoid")
+		if not (root and hum and hum.Health > 0) or (on("esp_targetonly") and not SelPlayers[plr.Name]) then
+			hide(e) return
+		end
+		local distance = (root.Position - myPos).Magnitude
+		if distance > val("esp_maxdist") then hide(e) return end
+
+		-- chams work even when the player is behind the camera
+		if on("esp_chams") then
+			local chams = e.chams
+			if not chams or chams.Parent ~= character then
+				if chams then chams:Destroy() end
+				chams = Instance.new("Highlight")
+				chams.Name = "CrimaxESP"
+				chams.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				chams.Parent = character
+				e.chams = chams
+			end
+			set(chams, "FillColor", val("esp_chams_color"))
+			set(chams, "OutlineColor", val("esp_chams_color"))
+			set(chams, "FillTransparency", val("esp_fill"))
+			chams.Enabled = true
+		elseif e.chams then
+			e.chams:Destroy()
+			e.chams = nil
+		end
+		if not hasDrawing then return end
+
+		local centre, visible = cam:WorldToViewportPoint(root.Position)
+		if not visible then
+			for _, object in ipairs(e.all) do set(object, "Visible", false) end
+			return
+		end
+		local top = cam:WorldToViewportPoint(root.Position + Vector3.new(0, 2.8, 0))
+		local bottom = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 3.2, 0))
+		local h = math.max(math.floor(bottom.Y - top.Y), 4)
+		local w = math.floor(h * 0.55)
+		local x, y = math.floor(centre.X - w / 2), math.floor(top.Y)
+
+		if on("esp_box") then
+			local c = val("esp_box_color")
+			local tl, tr = Vector2.new(x, y), Vector2.new(x + w, y)
+			local bl, br = Vector2.new(x, y + h), Vector2.new(x + w, y + h)
+			if val("esp_boxtype") == "Full" then
+				line(e.lines[1], tl, tr, c); line(e.lines[2], tr, br, c)
+				line(e.lines[3], br, bl, c); line(e.lines[4], bl, tl, c)
+				for i = 5, 8 do set(e.lines[i], "Visible", false) end
+			else
+				local lx, ly = Vector2.new(w * 0.28, 0), Vector2.new(0, h * 0.22)
+				line(e.lines[1], tl, tl + lx, c); line(e.lines[2], tl, tl + ly, c)
+				line(e.lines[3], tr, tr - lx, c); line(e.lines[4], tr, tr + ly, c)
+				line(e.lines[5], bl, bl + lx, c); line(e.lines[6], bl, bl - ly, c)
+				line(e.lines[7], br, br - lx, c); line(e.lines[8], br, br - ly, c)
+			end
+		else
+			for i = 1, 8 do set(e.lines[i], "Visible", false) end
+		end
+
+		local size, mid = val("esp_textsize"), x + w / 2
+		text(e.name, on("esp_name"), plr.DisplayName, Vector2.new(mid, y - size - 2), Options.esp_name_color.Value, size)
+		local below = y + h + 2
+		text(e.dist, on("esp_dist"), math.floor(distance) .. "m", Vector2.new(mid, below), Options.esp_dist_color.Value, size)
+		if on("esp_dist") then below += size end
+		local tool = on("esp_tool") and character:FindFirstChildOfClass("Tool")
+		text(e.tool, on("esp_tool"), tool and tool.Name or "none", Vector2.new(mid, below), Options.esp_tool_color.Value, size)
+
+		local health = on("esp_health")
+		set(e.hpBack, "Visible", health)
+		set(e.hpFill, "Visible", health)
+		if health then
+			local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+			local bar = math.max(math.floor(h * frac), 1)
+			set(e.hpBack, "Position", Vector2.new(x - 7, y - 1))
+			set(e.hpBack, "Size", Vector2.new(4, h + 2))
+			set(e.hpFill, "Position", Vector2.new(x - 6, y + h - bar))
+			set(e.hpFill, "Size", Vector2.new(2, bar))
+			set(e.hpFill, "Color", Color3.fromRGB(255, 50, 50):Lerp(Color3.fromRGB(60, 255, 90), frac))
+		end
+
+		if on("esp_tracer") then
+			local screen, origin = cam.ViewportSize, val("esp_origin")
+			local from = origin == "Mouse" and UIS_R:GetMouseLocation()
+				or Vector2.new(screen.X / 2, origin == "Top" and 0 or (origin == "Center" and screen.Y / 2 or screen.Y))
+			line(e.tracer, from, Vector2.new(centre.X, y + h), val("esp_tracer_color"))
+		else
+			set(e.tracer, "Visible", false)
+		end
+	end
+
+	local running = false
+	connect(RunService_R.RenderStepped, function()
+		if not on("esp_on") then
+			if running then
+				running = false
+				for _, e in pairs(entries) do hide(e) end
+			end
+			return
+		end
+		local cam = workspace.CurrentCamera
+		if not cam then return end
+		running = true
+		local myRoot = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+		local myPos = cam.Focus.Position -- the camera focus stays put while the root is thrown around
+		if not myRoot then myPos = cam.CFrame.Position end
+		for _, plr in ipairs(Players_R:GetPlayers()) do
+			if plr ~= LP then update(plr, cam, myPos) end
+		end
+	end)
+	connect(Players_R.PlayerRemoving, remove)
+	table.insert(conns, { Disconnect = function()
+		for plr in pairs(entries) do remove(plr) end
+	end })
+
+	if not hasDrawing then warn("[Crimax] ESP: this executor has no Drawing library, only Chams will work") end
+end)
+
 build("Misc", function()
 	local sup = MiscTab:AddLeftGroupbox("Support")
 	sup:AddToggle("tk_godmode", { Text = "Semi Godmode", Default = false,
@@ -428,18 +1180,25 @@ build("Misc", function()
 		end)
 	end)
 
+	local anti = MiscTab:AddLeftGroupbox("Anti Stomp")
+	anti:AddToggle("tk_antistomp", { Text = "Anti stomp", Default = false })
+
 	local attachBox = MiscTab:AddRightGroupbox("Attach")
-	playerDropdown(attachBox, "tk_attach_target", "Target", function(v) Attach.Target = v end)
 	addKey(attachBox:AddToggle("tk_attach_enabled", { Text = "Enabled", Default = false,
 		Callback = function(v) Attach.Enabled = v end }), "tk_attach_key", "None")
+	dependsOn(attachBox, { "tk_attach_enabled" }, function(b)
+		playerDropdown(b, "tk_attach_target", "Target", function(v) Attach.Target = v end)
+	end)
 
 	local flingBox = MiscTab:AddRightGroupbox("Fling")
-	playerDropdown(flingBox, "tk_fling_target", "Target", function(v) Fling.Target = v end)
 	addKey(flingBox:AddToggle("tk_fling_enabled", { Text = "Enabled", Default = false,
 		Callback = function(v)
 			Fling.Enabled = v
 			if v and startFlingLoop then startFlingLoop() end
 		end }), "tk_fling_key", "None")
+	dependsOn(flingBox, { "tk_fling_enabled" }, function(b)
+		playerDropdown(b, "tk_fling_target", "Target", function(v) Fling.Target = v end)
+	end)
 end)
 
 build("Shop", function()
@@ -553,6 +1312,10 @@ local function selectedPlayers()
 	return out
 end
 
+-- assigned further down; declared here so Attach and Fling see the real ones, not nil globals
+local supportHold
+local orbitActive = false
+
 local LogListeners = {}
 local function AddLog(text)
 	for _, fn in ipairs(LogListeners) do pcall(fn, text) end
@@ -562,18 +1325,50 @@ end
 -- ATTACH (Misc) -- sticks your real root to a few studs behind whoever is picked, every frame. Stands down
 -- while the orbit or a support trip owns the root, same as everything else.
 ----------------------------------------------------------------
-connect(RunService_R.Heartbeat, function()
-	if not Attach.Enabled or not Attach.Target then return end
-	if orbitActive or supportHold() then return end
-	local tplr = Players_R:FindFirstChild(Attach.Target)
+-- Collisions go off while attached (two overlapping characters would shove each other apart) and come back after.
+local attachCollide = {}
+local attachedHum, attachedName = nil, nil
+local function releaseAttach()
+	if attachedHum then attachedHum.PlatformStand = false end
+	attachedHum, attachedName = nil, nil
+	for part, was in pairs(attachCollide) do
+		if part.Parent then part.CanCollide = was end
+	end
+	table.clear(attachCollide)
+end
+local function attachStep()
+	-- read the UI directly so the loop can never disagree with what's shown
+	local toggle, picker = Toggles.tk_attach_enabled, Options.tk_attach_target
+	local name = picker and picker.Value
+	local tplr = toggle and toggle.Value and name and Players_R:FindFirstChild(tostring(name))
 	local troot = tplr and getRoot(tplr)
-	local root = getRoot(LP)
-	local hum = getHum(LP)
-	if not (troot and root and hum) or hum.Health <= 0 then return end
-	root.CFrame = troot.CFrame * CFrame.new(0, 0, 3)
-	root.AssemblyLinearVelocity = Vector3.zero
+	local root, hum = getRoot(LP), getHum(LP)
+	if not (troot and root and hum) or hum.Health <= 0 or (TK.Enabled and #selectedPlayers() > 0) or supportHold() then
+		releaseAttach()
+		return
+	end
+	for _, part in ipairs(LP.Character:GetDescendants()) do
+		if part:IsA("BasePart") and part.CanCollide then
+			attachCollide[part] = true
+			part.CanCollide = false
+		end
+	end
+	if attachedName ~= tplr.Name then
+		attachedName = tplr.Name
+		Library:Notify("Attached to " .. tplr.Name, 3)
+	end
+	attachedHum = hum
+	hum.Sit = false
+	hum.PlatformStand = true -- stops your own walk controller pulling you off them
+	root.CFrame = troot.CFrame
+	root.AssemblyLinearVelocity = troot.AssemblyLinearVelocity
 	root.AssemblyAngularVelocity = Vector3.zero
-end)
+end
+-- before physics (so it doesn't drift) and after (so the replicated position is exact)
+connect(RunService_R.Stepped, attachStep)
+connect(RunService_R.Heartbeat, attachStep)
+connect(RunService_R.RenderStepped, attachStep)
+table.insert(conns, { Disconnect = releaseAttach })
 connect(UIS_R.InputBegan, function(input, gp)
 	if gp or UIS_R:GetFocusedTextBox() then return end
 	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
@@ -735,11 +1530,9 @@ end
 ----------------------------------------------------------------
 -- ORBIT + DECOY
 ----------------------------------------------------------------
-local orbitActive = false
 local angle, cycleTimer, chaosFlip = 0, 0, false
 local decoy, decoyHum, decoyRoot
 local currentTarget, lastTarget = nil, nil
-local touchFlingSign = 1   -- alternates each frame Touch Fling is on, same up/down juddering the original GUI did
 
 local K = { tracks = {}, anims = {}, animCur = nil, isR6 = true }
 
@@ -1117,7 +1910,7 @@ end
 local function stompPlayer(plr, knockedSet)
 	local presses = TK.StompPresses
 	local fired, usedMethod, landed = 0, nil, false
-	local tried, fails = {}, {}
+	local tried = {}
 	local settle = math.max(STOMP_GAP, (dispPing / 1000) * 2 + 0.15)
 	for i = 1, presses do
 		if not (alive and TK.Enabled) then break end
@@ -1128,8 +1921,6 @@ local function stompPlayer(plr, knockedSet)
 			usedMethod = used
 			task.wait(settle)
 			if stompLanded(plr) then landed = true; break end
-			fails[name] = (fails[name] or 0) + 1
-			if fails[name] >= 2 then tried[name] = true end
 		else
 			break
 		end
@@ -1290,6 +2081,15 @@ do
 		root.AssemblyAngularVelocity = csyncRandVel(0.25)
 	end
 
+	-- Aureus "Destroy Cheaters": same throw-and-restore cycle, to one absurdly far fixed point.
+	local DESTROY_CHEATERS_POS = Vector3.new(11223344556677889900, 1, 1)
+	function CSync.destroyCheaters(root)
+		if not (root and root.Parent) then return end
+		pending = { root = root, cf = root.CFrame }
+		root.CFrame = CFrame.new(DESTROY_CHEATERS_POS)
+	end
+	CSync.restore = putBack
+
 	local STEP = "CrimaxCsyncRestore"
 	pcall(function() RunService_R:UnbindFromRenderStep(STEP) end)
 	RunService_R:BindToRenderStep(STEP, Enum.RenderPriority.First.Value + 1, putBack)
@@ -1306,7 +2106,7 @@ local Support = { busy = false, eating = false }
 -- Anything that moves your root (Autokill's orbit/stomp, the knife auto-click) checks this ONE function instead
 -- of Support.busy directly, so a support trip (buying armor/icecream) AND the icecream-healing csync hide both
 -- make Autokill stand down the same way, and it picks back up by itself the instant either one finishes.
-local function supportHold() return Support.busy or Support.eating or gunReloading end
+function supportHold() return Support.busy or (Support.eating and TK.Enabled) or gunReloading end
 local EAT_CLICKS, EAT_GAP = 2, 0.5
 
 local function norm(n) return (tostring(n):lower():gsub("[%[%]%s%-_]", "")) end
@@ -1377,7 +2177,7 @@ end
 -- o = { item, fuzzy, status, clicks, done }
 --   done(): optional, returns true once the purchase is confirmed (clicks again until then, max 5)
 --   clicks: how many clicks to send when there's no done() check
-local function supportTrip(o)
+local function shopTrip(o)
 	if not waitAlive(3) then return false end
 	local info = findShopItem(o.item, o.fuzzy)
 	if not info then
@@ -1424,6 +2224,38 @@ local function supportTrip(o)
 	if LP.Character == char then stay(0.1, origin) end
 	Status.text = nil
 	return success
+end
+
+-- Wraps every shop trip: the camera is parked on an invisible part where you were standing, so you can still
+-- rotate and zoom while your body goes and buys. The camera handler below picks Support.camAnchor up.
+local function supportTrip(o)
+	local root = getRoot(LP)
+	local anchor
+	if root then
+		anchor = Instance.new("Part")
+		anchor.Name = "CrimaxCamAnchor"
+		anchor.Anchored = true
+		anchor.CanCollide, anchor.CanQuery, anchor.CanTouch = false, false, false
+		anchor.Transparency = 1
+		anchor.Size = Vector3.one
+		anchor.CFrame = root.CFrame + Vector3.new(0, 1.5, 0)
+		anchor.Parent = workspace
+		Support.camAnchor = anchor
+		local cam = workspace.CurrentCamera
+		-- switch now rather than next frame, so the first teleport is never shown
+		if cam and cam.CameraSubject == getHum(LP) then cam.CameraSubject = anchor end
+	end
+
+	local ok, result = pcall(shopTrip, o)
+
+	if anchor then
+		Support.camAnchor = nil
+		local cam, hum = workspace.CurrentCamera, getHum(LP)
+		if cam and cam.CameraSubject == anchor and hum then cam.CameraSubject = hum end
+		anchor:Destroy()
+	end
+	if not ok then warn("[Crimax] shop trip failed: " .. tostring(result)) end
+	return ok and result == true
 end
 
 local function runTrip(o, after, claimed)
@@ -1473,8 +2305,9 @@ end
 
 local hideConn = nil
 local savedFallHeight = nil
-local function startHiding()
+local function startHiding(method)
 	if hideConn then return end
+	method = method or CSync.hide
 	-- CSync.hide throws your root up to ~999,000,000,000 studs away, in whichever of the 26 cube directions
 	-- comes up next -- some of those point straight down. Roblox destroys any part whose Y drops below
 	-- FallenPartsDestroyHeight the instant physics sees it there, which is BEFORE putBack's RenderStepped restore
@@ -1485,15 +2318,25 @@ local function startHiding()
 	workspace.FallenPartsDestroyHeight = 0 / 0
 	hideConn = RunService_R.Heartbeat:Connect(function()
 		local r = getRoot(LP)
-		if r then CSync.hide(r) end
+		if r then method(r) end
 	end)
 end
 local function stopHiding()
 	if hideConn then hideConn:Disconnect(); hideConn = nil end
+	CSync.restore() -- put the root back now, so a shop trip never records the far point as "home"
 	if savedFallHeight ~= nil then
 		workspace.FallenPartsDestroyHeight = savedFallHeight
 		savedFallHeight = nil
 	end
+end
+
+local armorCool, iceCool, armorWarned = 0, 0, false
+
+-- Armor fully gone (with Auto armor on) outranks eating.
+local function armorGone()
+	if not (Misc.AutoArmor and os.clock() >= armorCool) then return false end
+	local a = playerArmor()
+	return a ~= nil and a <= 0
 end
 
 local function eatOne()
@@ -1509,12 +2352,12 @@ local function eatOne()
 	for _ = 1, EAT_CLICKS do
 		if not (alive and tool.Parent == char) then break end
 		pcall(function() tool:Activate() end)
-		task.wait(EAT_GAP)
+		local clicked = os.clock()
+		while alive and os.clock() - clicked < EAT_GAP and not armorGone() do task.wait() end
+		if armorGone() then break end
 	end
 	return true
 end
-
-local armorCool, iceCool, armorWarned = 0, 0, false
 
 local function healWithIcecream(threshold)
 	Support.eating = true
@@ -1525,7 +2368,17 @@ local function healWithIcecream(threshold)
 			local hum = getHum(LP)
 			if not hum or hum.Health <= 0 or not h or h >= threshold then break end
 
-			if iceCount() == 0 then
+			if armorGone() then
+				stopHiding()
+				hum:UnequipTools()
+				Support.busy = true
+				local bought = supportTrip({
+					item = "Full Armor", fuzzy = true, status = "Buying armor",
+					done = function() return (playerArmor() or 0) > 0 end,
+				})
+				Support.busy = false
+				armorCool = os.clock() + (bought and 0.5 or 5)
+			elseif iceCount() == 0 then
 				stopHiding()   -- the buy needs the shop to actually see you there
 				Support.busy = true
 				local before = iceCount()
@@ -1542,7 +2395,7 @@ local function healWithIcecream(threshold)
 					fails = 0
 				end
 			else
-				startHiding()
+				if TK.Enabled then startHiding(CSync.destroyCheaters) else stopHiding() end
 				if not eatOne() then break end
 			end
 		end
@@ -1934,17 +2787,8 @@ connect(RunService_R.Heartbeat, function(dt)
 		root.CFrame = CFrame.lookAt(pos, Vector3.new(center.X, pos.Y, center.Z))
 	end
 
-	if TK.TouchFling then
-		touchFlingSign = -touchFlingSign
-		local side = Vector3.new(math.random(-100, 100), 0, math.random(-100, 100))
-		side = side.Magnitude > 1 and side.Unit or Vector3.new(1, 0, 0)
-		root.AssemblyLinearVelocity = side * 10000 + Vector3.new(0, 10000 * touchFlingSign, 0)
-		root.AssemblyAngularVelocity = Vector3.new(
-			math.random(-9000, 9000), math.random(-9000, 9000), math.random(-9000, 9000))
-	else
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-	end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
 end)
 
 connect(UIS_R.InputBegan, function(input)
@@ -1973,6 +2817,7 @@ RunService_R:BindToRenderStep("CrimaxOrbitCamera", Enum.RenderPriority.Camera.Va
 		if rh then desired = rh end
 	end
 	if not desired and orbitActive and decoyHum then desired = decoyHum end
+	if not desired and Support.camAnchor then desired = Support.camAnchor end
 
 	if desired then
 		overriding = true
@@ -2105,6 +2950,113 @@ connect(LP.CharacterAdded, function()
 end)
 
 ----------------------------------------------------------------
+-- HIT DETECTION: a selected target losing health while the ragebot is on
+----------------------------------------------------------------
+local lastHealth = setmetatable({}, { __mode = "k" })
+connect(RunService_R.Heartbeat, function()
+	if not (TK.Enabled and (FX.Sound or FX.visualGate.Value)) then
+		table.clear(lastHealth)
+		return
+	end
+	for _, plr in ipairs(selectedPlayers()) do
+		local h = getHum(plr)
+		if h then
+			local before = lastHealth[h]
+			lastHealth[h] = h.Health
+			if before and h.Health < before then FX.hit(plr.Character, before - h.Health) end
+		end
+	end
+end)
+
+----------------------------------------------------------------
+-- TOUCH FLING: the DuplexScripts velocity cycle (boost, restore before render, nudge)
+----------------------------------------------------------------
+local flinging, nudge = false, 0.1
+local function touchFlingStep()
+	if flinging or not (alive and TK.TouchFling) or supportHold() or Fling.Enabled then return end
+	local root = getRoot(LP)
+	if not root then return end
+	flinging = true
+	local vel = root.AssemblyLinearVelocity
+	root.AssemblyLinearVelocity = vel * 10000 + Vector3.new(0, 10000, 0)
+	RunService_R.RenderStepped:Wait()
+	if root.Parent then root.AssemblyLinearVelocity = vel end
+	RunService_R.Stepped:Wait()
+	if root.Parent then root.AssemblyLinearVelocity = vel + Vector3.new(0, nudge, 0) end
+	nudge = -nudge
+	flinging = false
+end
+-- deferred so it runs after every other Heartbeat writer (orbit zeroes velocity there)
+connect(RunService_R.Heartbeat, function() task.defer(touchFlingStep) end)
+
+----------------------------------------------------------------
+-- AUTO ANTI STOMP: reset the moment you're knocked
+----------------------------------------------------------------
+local resetCharacter = nil
+connect(RunService_R.Heartbeat, function()
+	local toggle = Toggles.tk_antistomp
+	local character = LP.Character
+	if not (toggle and toggle.Value and character) or resetCharacter == character then return end
+	local effects = character:FindFirstChild("BodyEffects")
+	local ko = effects and effects:FindFirstChild("K.O")
+	local down
+	if ko and character:GetAttribute("Knocked") == nil then
+		down = ko.Value == true
+	else
+		down = knockState(LP, TK.KnockedHP)
+	end
+	if not down then return end
+	resetCharacter = character
+	for _, part in ipairs(character:GetDescendants()) do
+		if part:IsA("BasePart") then part:Destroy() end
+	end
+end)
+
+----------------------------------------------------------------
+-- CROSSHAIR (follows the mouse, or the current target)
+----------------------------------------------------------------
+local crosshair = {}
+for i = 1, 4 do
+	local line = Instance.new("Frame")
+	line.AnchorPoint = Vector2.new(0.5, 0.5)
+	line.BorderSizePixel = 0
+	line.Visible = false
+	line.Parent = FX.gui
+	crosshair[i] = line
+end
+local crossAngle = 0
+connect(RunService_R.RenderStepped, function(dt)
+	local toggle = Toggles.cx_enabled
+	local on = toggle and toggle.Value
+	local centre
+	if on then
+		centre = UIS_R:GetMouseLocation()
+		local follow = Toggles.cx_ontarget
+		if follow and follow.Value and TK.Enabled then
+			local root = getRoot(currentTarget or selectedPlayers()[1])
+			local cam = workspace.CurrentCamera
+			if root and cam then
+				local v, visible = cam:WorldToViewportPoint(root.Position)
+				if visible then centre = Vector2.new(v.X, v.Y) end
+			end
+		end
+		crossAngle = (crossAngle + dt * Options.cx_spin.Value * 90) % 360
+	end
+	for i, line in ipairs(crosshair) do
+		line.Visible = on and true or false
+		if on then
+			local angle = math.rad(crossAngle + (i - 1) * 90)
+			local length = Options.cx_length.Value
+			local reach = Options.cx_gap.Value + length / 2
+			line.Position = UDim2.fromOffset(centre.X + math.cos(angle) * reach, centre.Y + math.sin(angle) * reach)
+			line.Size = UDim2.fromOffset(length, Options.cx_thickness.Value)
+			line.Rotation = math.deg(angle)
+			line.BackgroundColor3 = Options.cx_color.Value
+		end
+	end
+end)
+
+----------------------------------------------------------------
 -- CLEANUP
 ----------------------------------------------------------------
 _G.CrimaxCleanup = function()
@@ -2115,6 +3067,7 @@ _G.CrimaxCleanup = function()
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	table.clear(conns)
 	destroyShell()
+	pcall(FX.destroy)
 	for _, inst in ipairs({ StatusGui, TracerGui }) do
 		pcall(function() inst:Destroy() end)
 	end
